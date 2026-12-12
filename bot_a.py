@@ -127,14 +127,18 @@ def run_cycle():
             symbols = [symbol for symbol in configured_symbols if symbol.upper() in live_symbols]
             unavailable = [symbol for symbol in configured_symbols if symbol.upper() not in live_symbols]
             logger.info(
-                "Delta product discovery: %d/%d configured symbols are live perpetuals; unavailable=%s",
-                len(symbols), len(configured_symbols), ",".join(unavailable) or "none",
+                "Delta product discovery: %d/%d configured symbols are live perpetuals; live=%s; unavailable=%s",
+                len(symbols), len(configured_symbols), ",".join(symbols) or "none",
+                ",".join(unavailable) or "none",
             )
             if not symbols:
-                logger.warning("Product discovery returned no configured matches; using configured symbols as fallback")
-                symbols = configured_symbols
+                logger.error(
+                    "No configured symbols are currently live perpetuals; refusing to request stale/delisted symbols"
+                )
+                await data_feed.close()
+                return []
         else:
-            logger.warning("Delta product discovery unavailable; using configured symbol list")
+            logger.warning("Delta product discovery unavailable; using configured symbol list as temporary fallback")
             symbols = configured_symbols
 
         results = await asyncio.gather(*(
@@ -147,13 +151,29 @@ def run_cycle():
         import asyncio
         histories = asyncio.run(fetch_histories())
         evaluated = 0
+        empty_history = 0
+        insufficient_history = 0
+        stale_or_invalid = 0
         for symbol, history in histories:
             history.sort(key=lambda item: item.timestamp)
+            if not history:
+                empty_history += 1
+                logger.warning("Skipping %s: API returned zero candles", symbol)
+                continue
             if len(history) < indicators.min_warmup:
-                logger.warning("Skipping %s: warm-up %d/%d candles", symbol, len(history), indicators.min_warmup)
+                insufficient_history += 1
+                logger.warning(
+                    "Skipping %s: warm-up %d/%d candles",
+                    symbol, len(history), indicators.min_warmup,
+                )
                 continue
             candle = history[-1]
             if not candle.is_fresh or not IndicatorSuite.validate_candle(candle):
+                stale_or_invalid += 1
+                logger.warning(
+                    "Skipping %s: latest candle stale or invalid (age=%ss)",
+                    symbol, candle.age_seconds,
+                )
                 continue
             indicator_values = indicators.compute_all(symbol, candle, history)
             ctx = {
@@ -181,7 +201,10 @@ def run_cycle():
                 finally:
                     state_store.mark_processed(key)
             evaluated += 1
-        logger.info("Cycle complete: %d/%d symbols evaluated", evaluated, len(histories))
+        logger.info(
+            "Cycle complete: evaluated=%d/%d empty=%d insufficient_warmup=%d stale_or_invalid=%d",
+            evaluated, len(histories), empty_history, insufficient_history, stale_or_invalid,
+        )
         state_store.process_unsent_queue(telegram)
         state_store.process_pending_saves()
         state_store.save_state()
