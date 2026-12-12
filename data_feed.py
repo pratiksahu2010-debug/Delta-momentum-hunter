@@ -120,23 +120,24 @@ class DataFeed:
         """Fetch historical OHLC candle data for a symbol."""
         params = {
             "symbol": symbol,
-            "interval": interval,
+            "resolution": interval,
         }
         if start_time is not None:
-            params["start_time"] = int(start_time)
+            params["start"] = int(start_time)
         if end_time is not None:
-            params["end_time"] = int(end_time)
+            params["end"] = int(end_time)
 
-        data = await self._get("chart/history", params)
-        if not data or "candles" not in data:
+        data = await self._get("history/candles", params)
+        rows = (data or {}).get("result") or (data or {}).get("candles") or []
+        if not rows:
             logger.warning("No candle data returned for %s", symbol)
             return []
 
         candles = []
-        for c in data["candles"]:
+        for c in rows:
             # Expected format: timestamp, open, high, low, close, volume
             try:
-                ts = int(c.get("timestamp", 0))
+                ts = int(c.get("time", c.get("timestamp", 0)))
                 open_ = float(c.get("open", 0))
                 high = float(c.get("high", 0))
                 low = float(c.get("low", 0))
