@@ -242,6 +242,32 @@ def run_web_mode():
         run_cycle()
         return {"status": "cycle complete"}, 200
 
+    @app.route("/fb", methods=["GET"])
+    def feedback():
+        """Validate and persist a signed Telegram feedback vote."""
+        from flask import request
+        import time
+        sid = request.args.get("sid", "")
+        vote = request.args.get("v", "")
+        raw_ts = request.args.get("ts", "")
+        signature = request.args.get("sig", "")
+        allowed = {"good_entry", "too_early", "too_late", "bad_signal"}
+        try:
+            timestamp = int(raw_ts)
+        except (TypeError, ValueError):
+            return "Invalid feedback link", 400
+        if vote not in allowed or abs(int(time.time()) - timestamp) > 7 * 24 * 3600:
+            return "Invalid or expired feedback link", 400
+        payload = {"sid": sid, "v": vote, "ts": timestamp}
+        if not telegram or not telegram._verify_signature(payload, signature):
+            return "Invalid feedback signature", 400
+        try:
+            state_store.save_feedback(sid, vote)
+            return "<h3>Feedback saved</h3>", 200
+        except Exception:
+            logger.exception("Feedback persistence failed")
+            return "Could not save feedback", 503
+
     # Bind the HTTP port immediately; initialize the trading worker in the background.
     import threading
     import time
