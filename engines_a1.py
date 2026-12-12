@@ -14,8 +14,10 @@ Avoid triggering on one isolated abnormal candle."
 import logging
 import numpy as np
 from typing import Optional, Dict, Any
+import os
 
-from indicators import IndicatorResult, Candle
+from indicators import IndicatorResult
+from data_feed import Candle
 
 logger = logging.getLogger("bot_a.engine.A1")
 
@@ -55,29 +57,23 @@ class EngineA1:
                 return None
 
             # Condition 1: Sharp ATR-normalized acceleration
-            # ROC must be above threshold multiplied by ATR normalization
-            # "Sharp ATR-normalized acceleration" means ROC / ATR exceeds multiplier
             atr_normalized_roc = abs(roc_5) / atr if atr > 0 else 0
             acceleration_condition = atr_normalized_roc > self.atr_multiplier
 
             # Condition 2: Strong candle body/close location
-            # Strong body: body is a significant % of range
             body_strength = abs(candle_body) / candle_range if candle_range > 0 else 0
-            strong_body = body_strength > 0.5  # body > 50% of range
+            strong_body = body_strength > 0.5
 
             # Close location: close should be toward the upper end of the range (for LONG)
-            # For directional expansion, we check |close_location| is high
-            strong_close_loc = abs(close_location) > 0.6  # close near edge of range
+            strong_close_loc = abs(close_location) > 0.6
 
             # Condition 3: Meaningful volume expansion
-            vol_expansion = rel_volume > self.vol_expansion  # e.g., 1.5x average volume
+            vol_expansion = rel_volume > self.vol_expansion
 
             # Condition 4: Rising short-term ROC (confirmation)
-            # ROC should be positive and growing (not just one candle)
             roc_rising = roc_5 > 0 if not np.isnan(roc_5) else False
 
             # ALL conditions must be met for LONG momentum explosion
-            # For SHORT, we invert some conditions (price moving down)
             conditions_met = (
                 acceleration_condition
                 and strong_body
@@ -87,10 +83,7 @@ class EngineA1:
             )
 
             # Avoid triggering on one isolated abnormal candle:
-            # We require that ROC_10 also confirms the trend (not just 5-period)
-            # If ROC_10 is available and has opposite sign, dampen the signal
             if not np.isnan(roc_10):
-                # If short-term ROC is positive but long-term is negative, it's a reversal, not explosion
                 if roc_5 > 0 and roc_10 < 0:
                     conditions_met = False
                     logger.debug(
@@ -104,8 +97,7 @@ class EngineA1:
             # Determine direction based on close location and ROC sign
             direction = "LONG" if roc_5 > 0 and close_location > 0 else "SHORT"
 
-            # Compute score (1-10 scale, normalized to 10 as per main requirements)
-            # Score components: ROC strength, volume expansion, body strength, close location
+            # Compute score (1-10 scale, normalized to 10)
             score_components = []
             if acceleration_condition:
                 score_components.append("ATR-norm accel")
@@ -118,14 +110,11 @@ class EngineA1:
             if roc_rising:
                 score_components.append("ROC rising")
 
-            # Normalized score: base 5 + component contributions
             base_score = 5.0
-            component_bonus = len(score_components) * 1.0  # 1 point per component
-            # Cap at 10, normalize to 10-scale
+            component_bonus = len(score_components) * 1.0
             raw_score = base_score + component_bonus
             score = min(raw_score, 10.0)
 
-            # Details for logging
             details = (
                 f"A1 Momentum Explosion: accel={acceleration_condition}, "
                 f"body_strength={body_strength:.2f}, close_loc={close_location:.2f}, "
@@ -152,11 +141,6 @@ class EngineA1:
             return None
 
     def _get_threshold(self, direction: str) -> float:
-        """Get threshold for the given direction.
-
-        Defaults: LONG threshold 7, SHORT threshold 7 on 1-10 scale.
-        Configurable via DEFAULT_ALERT_THRESHOLD env var.
-        """
+        """Get threshold for the given direction."""
         base = float(os.environ.get("DEFAULT_ALERT_THRESHOLD", "7"))
-        # Slight adjustment per direction if needed
         return base
