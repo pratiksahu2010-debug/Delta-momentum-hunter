@@ -193,29 +193,25 @@ def main():
     )
     args = parser.parse_args()
 
-    # Initialize all components
-    initialize()
-
     if args.web:
-        # Web mode: serve /ping and trigger evaluation cycles
         run_web_mode()
-    elif args.once:
-        # Single cycle
+        return
+
+    initialize()
+    if args.once:
         run_cycle()
-    else:
-        # Continuous mode: run evaluation cycles at intervals
-        logger.info("Starting continuous mode. Running evaluation cycles every %s seconds", config.EVAL_INTERVAL)
-        while True:
-            try:
-                run_cycle()
-                # Sleep until next cycle
-                import time
-                time.sleep(config.EVAL_INTERVAL)
-            except KeyboardInterrupt:
-                handle_sigterm(signal.SIGINT, None)
-            except Exception as e:
-                logger.error("Unexpected error in main loop: %s", e, exc_info=True)
-                # Continue loop; don't crash on transient errors
+        return
+
+    logger.info("Starting continuous mode; interval=%s seconds", config.EVAL_INTERVAL)
+    import time
+    while True:
+        try:
+            run_cycle()
+            time.sleep(config.EVAL_INTERVAL)
+        except KeyboardInterrupt:
+            handle_sigterm(signal.SIGINT, None)
+        except Exception:
+            logger.exception("Unexpected error in main loop")
 
 
 def run_web_mode():
@@ -235,10 +231,24 @@ def run_web_mode():
         run_cycle()
         return {"status": "cycle complete"}, 200
 
-    # Start the Flask server
+    # Bind the HTTP port immediately; initialize the trading worker in the background.
+    import threading
+    import time
+
+    def worker():
+        try:
+            initialize()
+            logger.info("Background signal worker initialized")
+            while True:
+                run_cycle()
+                time.sleep(config.EVAL_INTERVAL)
+        except Exception:
+            logger.exception("Background worker stopped during initialization")
+
+    threading.Thread(target=worker, name="signal-worker", daemon=True).start()
     port = int(os.environ.get("PORT", 8080))
-    logger.info("Starting web mode on port %s", port)
-    app.run(host="0.0.0.0", port=port)
+    logger.info("Starting web mode on 0.0.0.0:%s", port)
+    app.run(host="0.0.0.0", port=port, threaded=True)
 
 
 if __name__ == "__main__":
