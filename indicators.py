@@ -18,7 +18,7 @@ Indicators implemented (all deterministic, no randomness):
 
 import numpy as np
 import pandas as pd
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 from dataclasses import dataclass
 import logging
 
