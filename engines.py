@@ -76,14 +76,14 @@ class EngineSuite:
         from engines_a8 import EngineA8
 
         self.engines = [
-            EngineA1("A1", self.config),
-            EngineA2("A2", self.config),
-            EngineA3("A3", self.config),
-            EngineA4("A4", self.config),
-            EngineA5("A5", self.config),
-            EngineA6("A6", self.config),
-            EngineA7("A7", self.config),
-            EngineA8("A8", self.config),
+            EngineA1(self.config),
+            EngineA2(self.config),
+            EngineA3(self.config),
+            EngineA4(self.config),
+            EngineA5(self.config),
+            EngineA6(self.config),
+            EngineA7(self.config),
+            EngineA8(self.config),
         ]
         logger.info("Initialized %d engines", len(self.engines))
 
