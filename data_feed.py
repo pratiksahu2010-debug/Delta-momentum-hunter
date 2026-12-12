@@ -108,11 +108,22 @@ class DataFeed:
 
     async def fetch_products(self, contract_types: str = "perpetual_futures",
                            state: str = "live") -> List[Dict]:
-        """Fetch all perpetual futures products from Delta India."""
-        data = await self._get("products", {"contract_types": contract_types, "state": state})
-        if data and "products" in data:
-            return data["products"]
-        return []
+        """Fetch the live perpetual product catalog from Delta India."""
+        data = await self._get(
+            "products",
+            {
+                "contract_types": contract_types,
+                "states": state,
+                "page_size": 100,
+            },
+        )
+        if not data:
+            return []
+        products = data.get("result") or data.get("products") or []
+        return [
+            product for product in products
+            if isinstance(product, dict) and product.get("symbol")
+        ]
 
     async def fetch_candle_history(self, symbol: str, interval: str = "5m",
                                   start_time: Optional[int] = None,
