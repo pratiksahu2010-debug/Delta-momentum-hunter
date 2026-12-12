@@ -223,6 +223,10 @@ def run_web_mode():
 
     app = flask.Flask(__name__)
 
+    @app.route("/", methods=["GET", "HEAD"])
+    def index():
+        return {"status": "ok", "service": "Delta Momentum Hunter"}, 200
+
     @app.route("/ping", methods=["GET", "HEAD"])
     def ping():
         """Return HTTP 204, empty body. Used by external pingers every 5-10 minutes."""
