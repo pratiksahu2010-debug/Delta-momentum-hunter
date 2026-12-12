@@ -292,19 +292,30 @@ class StateStore:
 
     # --- Stats & Feedback ---
 
-    def save_feedback(self, signal_id: int, feedback_type: str):
-        """Save one feedback per signal (a later tap replaces it)."""
+    def save_feedback(self, signal_id: str, feedback_type: str):
+        """Save feedback against the composite signal key used in Telegram links."""
         try:
+            parts = str(signal_id).rsplit("_", 3)
+            if len(parts) != 4:
+                raise ValueError("Invalid signal reference")
+            symbol, engine_name, direction, candle_time = parts
             conn = psycopg2.connect(self.neon_url)
-            cursor = conn.cursor()
-            cursor.execute(
-                "UPDATE signals SET feedback = %s WHERE id = %s",
-                (feedback_type, signal_id)
-            )
-            conn.commit()
-            conn.close()
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        """UPDATE signals SET feedback = %s
+                           WHERE symbol = %s AND engine_name = %s
+                             AND direction = %s AND candle_time = %s""",
+                        (feedback_type, symbol, engine_name, direction, int(candle_time))
+                    )
+                    if cursor.rowcount == 0:
+                        raise ValueError("Signal not found for feedback")
+                conn.commit()
+            finally:
+                conn.close()
         except Exception as e:
             logger.error("Feedback save error: %s", e)
+            raise
 
     def get_stats(self) -> Dict[str, Any]:
         """Fetch per-engine statistics from Neon."""
