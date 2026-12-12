@@ -90,10 +90,6 @@ def initialize():
     telegram = TelegramAlerts(config)
     logger.info("Telegram alerts initialized")
 
-    # Set up signal handlers for graceful shutdown
-    signal.signal(signal.SIGTERM, handle_sigterm)
-    signal.signal(signal.SIGINT, handle_sigterm)
-
     logger.info("All components initialized successfully")
 
 
@@ -197,9 +193,11 @@ def main():
     args = parser.parse_args()
 
     if args.web:
+        install_signal_handlers()
         run_web_mode()
         return
 
+    install_signal_handlers()
     initialize()
     if args.once:
         run_cycle()
@@ -215,6 +213,12 @@ def main():
             handle_sigterm(signal.SIGINT, None)
         except Exception:
             logger.exception("Unexpected error in main loop")
+
+
+def install_signal_handlers():
+    """Register process signal handlers from the main interpreter thread."""
+    signal.signal(signal.SIGTERM, handle_sigterm)
+    signal.signal(signal.SIGINT, handle_sigterm)
 
 
 def run_web_mode():
