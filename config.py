@@ -39,7 +39,7 @@ class Config:
     SCORE_DEFAULT: float = float(os.getenv("SCORE_DEFAULT", "5"))
     MAX_VOTES_PER_ENGINE: int = int(os.getenv("MAX_VOTES_PER_ENGINE", "3"))
     NEON_DB_URL: str = os.getenv("NEON_DB_URL", "")
-    SQLITE_PATH: str = os.getenv("SQLITE_PATH", "bot_a_state.sqlite")
+    SQLITE_PATH: str = os.getenv("SQLITE_PATH", "/tmp/bot_a_state.sqlite")
     TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
     TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "")
     TELEGRAM_HMAC_SECRET: str = os.getenv("TELEGRAM_HMAC_SECRET", "change-this-secret")
