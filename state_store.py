@@ -9,6 +9,7 @@ Handles:
 """
 
 import sqlite3
+import os
 import psycopg2
 from psycopg2.extras import execute_values
 import logging
@@ -42,6 +43,8 @@ class StateStore:
     def _init_sqlite(self):
         """Initialize SQLite local database."""
         try:
+            db_dir = os.path.dirname(os.path.abspath(self.sqlite_path))
+            os.makedirs(db_dir, exist_ok=True)
             conn = sqlite3.connect(self.sqlite_path)
             cursor = conn.cursor()
             # Table for deduplication
