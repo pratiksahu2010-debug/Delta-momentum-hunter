@@ -66,6 +66,15 @@ class StateStore:
                     attempts INTEGER DEFAULT 0
                 )
             """)
+            # Local retry queue for signals that could not be persisted to Neon.
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS pending_signal_saves (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    signal_json TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    attempts INTEGER DEFAULT 0
+                )
+            """)
             # Table for candle state (to survive restarts)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS candle_state (
@@ -152,44 +161,108 @@ class StateStore:
     # --- Signal Storage (Neon) ---
 
     def save_signal(self, signal: Any):
-        """Save each signal to Neon Postgres before sending.
-
-        Per main requirements: "Save each signal to Neon before sending.
-        If Neon is down, still send, and save later."
-        """
+        """Save a signal to Neon; queue locally when Neon is unavailable."""
         try:
-            conn = psycopg2.connect(self.neon_url)
-            cursor = conn.cursor()
-            # Use JSONB for indicators (store state at signal time)
-            indicators_json = json.dumps(signal.indicators_ctx) if hasattr(signal, 'indicators_ctx') else '{}'
-
-            cursor.execute(
-                """
-                INSERT INTO signals (symbol, engine_name, direction, candle_time, score, threshold, details, indicators)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    signal.symbol,
-                    signal.engine_name,
-                    signal.direction,
-                    signal.candle_time,
-                    signal.score,
-                    signal.threshold,
-                    signal.details,
-                    indicators_json,
-                )
+            indicators_json = json.dumps(
+                getattr(signal, "indicators_ctx", {}) or {}, default=str
             )
-            conn.commit()
-            conn.close()
+            with psycopg2.connect(self.neon_url) as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO signals
+                            (symbol, engine_name, direction, candle_time, score,
+                             threshold, details, indicators)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            signal.symbol, signal.engine_name, signal.direction,
+                            signal.candle_time, signal.score, signal.threshold,
+                            signal.details, indicators_json,
+                        )
+                    )
+            return True
         except Exception as e:
-            logger.error("Neon save error: %s. Signal will be queued for later save.", e)
-            # Queue for later save if Neon is down
+            logger.error("Neon save error: %s. Signal queued for later save.", e)
             self.queue_unsent_save(signal)
+            return False
 
     def queue_unsent_save(self, signal: Any):
-        """Queue a signal for saving to Neon if the database was down."""
-        # This would use another SQLite table or in-memory list
-        pass
+        """Persist a failed Neon write to the local SQLite retry queue."""
+        try:
+            signal_data = {
+                "symbol": signal.symbol,
+                "engine_name": signal.engine_name,
+                "direction": signal.direction,
+                "candle_time": int(signal.candle_time),
+                "score": float(signal.score),
+                "threshold": float(signal.threshold),
+                "details": str(signal.details),
+                "indicators": getattr(signal, "indicators_ctx", {}) or {},
+            }
+            conn = sqlite3.connect(self.sqlite_path)
+            try:
+                conn.execute(
+                    "INSERT INTO pending_signal_saves (signal_json, created_at) VALUES (?, ?)",
+                    (json.dumps(signal_data, default=str), int(time.time()))
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.error("Failed to queue Neon signal save locally: %s", e)
+
+    def process_pending_saves(self, limit: int = 50):
+        """Retry pending Neon writes without duplicating already-saved signals."""
+        if not self.neon_url:
+            return
+        try:
+            local = sqlite3.connect(self.sqlite_path)
+            try:
+                rows = local.execute(
+                    "SELECT id, signal_json FROM pending_signal_saves ORDER BY id LIMIT ?",
+                    (int(limit),)
+                ).fetchall()
+                for row_id, raw in rows:
+                    item = json.loads(raw)
+                    try:
+                        indicators_json = json.dumps(item.get("indicators", {}), default=str)
+                        with psycopg2.connect(self.neon_url) as conn:
+                            with conn.cursor() as cursor:
+                                cursor.execute(
+                                    """
+                                    INSERT INTO signals
+                                        (symbol, engine_name, direction, candle_time, score,
+                                         threshold, details, indicators)
+                                    SELECT %s, %s, %s, %s, %s, %s, %s, %s
+                                    WHERE NOT EXISTS (
+                                        SELECT 1 FROM signals
+                                        WHERE symbol = %s AND engine_name = %s
+                                          AND direction = %s AND candle_time = %s
+                                    )
+                                    """,
+                                    (
+                                        item["symbol"], item["engine_name"], item["direction"],
+                                        item["candle_time"], item["score"], item["threshold"],
+                                        item["details"], indicators_json,
+                                        item["symbol"], item["engine_name"], item["direction"],
+                                        item["candle_time"],
+                                    )
+                                )
+                        local.execute("DELETE FROM pending_signal_saves WHERE id = ?", (row_id,))
+                        local.commit()
+                    except Exception as e:
+                        local.execute(
+                            "UPDATE pending_signal_saves SET attempts = attempts + 1 WHERE id = ?",
+                            (row_id,)
+                        )
+                        local.commit()
+                        logger.warning("Neon retry failed for queued signal %s: %s", row_id, e)
+                        break
+            finally:
+                local.close()
+        except Exception as e:
+            logger.error("Failed to process pending Neon saves: %s", e)
 
     # --- Unsent Alert Queue (Telegram) ---
 
