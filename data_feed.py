@@ -108,22 +108,57 @@ class DataFeed:
 
     async def fetch_products(self, contract_types: str = "perpetual_futures",
                            state: str = "live") -> List[Dict]:
-        """Fetch the live perpetual product catalog from Delta India."""
-        data = await self._get(
-            "products",
-            {
+        """Fetch the complete live perpetual catalog using Delta's cursor pagination."""
+        products: List[Dict] = []
+        after: Optional[str] = None
+        seen_cursors = set()
+
+        # Products are cursor-paginated. Keep a defensive page limit so a broken
+        # cursor from the upstream API cannot trap the scanner in an infinite loop.
+        for _ in range(20):
+            params = {
                 "contract_types": contract_types,
                 "states": state,
                 "page_size": 100,
-            },
-        )
-        if not data:
-            return []
-        products = data.get("result") or data.get("products") or []
-        return [
-            product for product in products
-            if isinstance(product, dict) and product.get("symbol")
-        ]
+            }
+            if after:
+                params["after"] = after
+
+            data = await self._get("products", params)
+            if not data:
+                if not products:
+                    logger.warning("Delta product catalog request returned no data")
+                break
+
+            page = data.get("result") or data.get("products") or []
+            if isinstance(page, list):
+                products.extend(
+                    product for product in page
+                    if isinstance(product, dict) and product.get("symbol")
+                )
+
+            meta = data.get("meta") or {}
+            next_after = meta.get("after") if isinstance(meta, dict) else None
+            if not next_after or next_after in seen_cursors:
+                break
+            seen_cursors.add(next_after)
+            after = next_after
+
+        # De-duplicate defensively while preserving exchange order.
+        unique: Dict[str, Dict] = {}
+        for product in products:
+            symbol = str(product.get("symbol", "")).upper()
+            product_state = str(product.get("state", state)).lower()
+            product_type = str(product.get("contract_type", contract_types)).lower()
+            if not symbol or product_state != state.lower():
+                continue
+            if product_type != contract_types.lower():
+                continue
+            unique[symbol] = product
+
+        result = list(unique.values())
+        logger.info("Delta returned %d unique %s/%s products", len(result), contract_types, state)
+        return result
 
     async def fetch_candle_history(self, symbol: str, interval: str = "5m",
                                   start_time: Optional[int] = None,
