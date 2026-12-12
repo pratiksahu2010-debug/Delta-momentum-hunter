@@ -116,8 +116,29 @@ def run_cycle():
                     logger.exception("Candle fetch failed for %s", symbol)
                     return symbol, []
 
+        configured_symbols = list(config.DEFAULT_SYMBOLS[:config.MAX_SYMBOLS])
+        products = await data_feed.fetch_products()
+        if products:
+            live_symbols = {
+                str(product.get("symbol", "")).upper()
+                for product in products
+                if product.get("symbol")
+            }
+            symbols = [symbol for symbol in configured_symbols if symbol.upper() in live_symbols]
+            unavailable = [symbol for symbol in configured_symbols if symbol.upper() not in live_symbols]
+            logger.info(
+                "Delta product discovery: %d/%d configured symbols are live perpetuals; unavailable=%s",
+                len(symbols), len(configured_symbols), ",".join(unavailable) or "none",
+            )
+            if not symbols:
+                logger.warning("Product discovery returned no configured matches; using configured symbols as fallback")
+                symbols = configured_symbols
+        else:
+            logger.warning("Delta product discovery unavailable; using configured symbol list")
+            symbols = configured_symbols
+
         results = await asyncio.gather(*(
-            fetch_one(symbol) for symbol in config.DEFAULT_SYMBOLS[:config.MAX_SYMBOLS]
+            fetch_one(symbol) for symbol in symbols
         ))
         await data_feed.close()
         return results
