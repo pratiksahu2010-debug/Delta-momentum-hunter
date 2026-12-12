@@ -1,0 +1,126 @@
+"""
+engines.py — 8 signal engines (A1–A8), adapted from Bot A for Delta Exchange India.
+
+Each engine is independent and exposes evaluate(ctx) -> EngineResult.
+A central orchestrator aggregates results.
+Engine-specific thresholds are configurable starting defaults (per config.py).
+"""
+
+import logging
+import math
+from typing import Dict, Any, List, Optional, Tuple
+import numpy as np
+
+from indicators import IndicatorResult, Candle
+
+logger = logging.getLogger("bot_a.engines")
+
+
+# --- Engine result model ---
+
+class EngineResult:
+    """Result from a single engine evaluation."""
+
+    __slots__ = (
+        "engine_name", "symbol", "direction", "candle_time",
+        "threshold", "score", "conditions_met", "details",
+        "timestamp", "should_send", "dedup_key",
+    )
+
+    def __init__(
+        self,
+        engine_name: str,
+        symbol: str,
+        direction: str,  # "LONG" or "SHORT"
+        candle_time: int,
+        threshold: float,
+        score: float,
+        conditions_met: bool,
+        details: str,
+        timestamp: int,
+    ):
+        self.engine_name = engine_name
+        self.symbol = symbol
+        self.direction = direction
+        self.candle_time = candle_time
+        self.threshold = threshold
+        self.score = score
+        self.conditions_met = conditions_met
+        self.details = details
+        self.timestamp = timestamp
+        # Dedup key: same symbol + engine + direction + candle time
+        self.dedup_key = (symbol, engine_name, direction, candle_time)
+
+        # Derived: should_send based on score vs threshold
+        self.should_send = score >= threshold
+
+
+class EngineSuite:
+    """Manage all 8 engines (A1–A8), each independent."""
+
+    def __init__(self, config: Any):
+        self.config = config
+        self.engines: List[Any] = []
+        self._init_engines()
+
+    def _init_engines(self):
+        """Initialize all 8 engines."""
+        from .engines_a1 import EngineA1
+        from .engines_a2 import EngineA2
+        from .engines_a3 import EngineA3
+        from .engines_a4 import EngineA4
+        from .engines_a5 import EngineA5
+        from .engines_a6 import EngineA6
+        from .engines_a7 import EngineA7
+        from .engines_a8 import EngineA8
+
+        self.engines = [
+            EngineA1("A1", self.config),
+            EngineA2("A2", self.config),
+            EngineA3("A3", self.config),
+            EngineA4("A4", self.config),
+            EngineA5("A5", self.config),
+            EngineA6("A6", self.config),
+            EngineA7("A7", self.config),
+            EngineA8("A8", self.config),
+        ]
+        logger.info("Initialized %d engines", len(self.engines))
+
+    def evaluate_all(
+        self, symbol: str, ctx: Dict[str, Any]
+    ) -> List[EngineResult]:
+        """Evaluate all engines for a symbol given context.
+
+        Each engine runs independently. One error does not stop others.
+        Returns list of EngineResult, one per engine that produced output.
+        """
+        results = []
+        candle = ctx.get("candle")
+        indicators_result = ctx.get("indicators")
+
+        if candle is None or indicators_result is None:
+            logger.warning("Missing candle or indicators in engine evaluation ctx")
+            return results
+
+        for engine in self.engines:
+            try:
+                result = engine.evaluate(candle, indicators_result)
+                if result is not None:
+                    results.append(result)
+            except Exception as e:
+                logger.error(
+                    "Engine %s evaluation error for %s: %s",
+                    engine.engine_name, symbol, e,
+                    exc_info=True,
+                )
+                # Per main requirements: "One error must not stop the others"
+                # Continue to next engine
+
+        return results
+
+    def get_engine(self, name: str) -> Optional[Any]:
+        """Get engine by name."""
+        for engine in self.engines:
+            if engine.engine_name == name:
+                return engine
+        return None
