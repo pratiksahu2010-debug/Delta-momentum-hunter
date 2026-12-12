@@ -98,80 +98,78 @@ def initialize():
 
 
 def run_cycle():
-    """Run one evaluation cycle: fetch new candles, evaluate all engines, send signals."""
+    """Fetch completed candles and evaluate the configured symbol universe."""
     global data_feed, indicators, engines, orchestrator, state_store, telegram, config
 
-    try:
-        # Step 1: Check WebSocket feed freshness
-        feed_status = data_feed.check_feed_freshness()
-        if feed_status.get("stale"):
-            logger.warning("Feed stale: %s", feed_status.get("message"))
-            # Don't block all engines — only those dependent on this feed are affected
-            # (per main requirements: "Required stale or invalid feeds block only engines that depend on them")
+    async def fetch_histories():
+        import asyncio
+        from datetime import datetime, timezone
+        semaphore = asyncio.Semaphore(8)
+        interval = 300 if config.PRIMARY_TIMEFRAME == "5m" else 60
+        end_time = (int(datetime.now(timezone.utc).timestamp()) // interval) * interval - interval
+        start_time = end_time - 120 * interval
 
-        # Step 2: Fetch any new completed candles since last check
-        new_candles = data_feed.fetch_new_candles()
-        logger.debug("Fetched %d new candles", len(new_candles))
-
-        # Step 3: For each symbol with new candles, evaluate all engines
-        for candle in new_candles:
-            symbol = candle["symbol"]
-            ctx = {
-                "candle": candle,
-                "indicators": indicators.compute_all(symbol, candle),
-                "timestamp": candle["timestamp"],
-                "symbol": symbol,
-                "direction": None,  # Will be set by engines that fire
-            }
-
-            # Evaluate each engine independently
-            engine_results = engines.evaluate_all(symbol, ctx)
-
-            # Aggregate results through orchestrator
-            aggregated = orchestrator.aggregate(engine_results, ctx)
-
-            if aggregated.signals:
-                # Step 4: Deduplicate before sending
-                for signal in aggregated.signals:
-                    # Deduplication: same symbol + engine + direction + candle time
-                    dedup_key = (
-                        signal.symbol,
-                        signal.engine_name,
-                        signal.direction,
-                        signal.candle_time,
+        async def fetch_one(symbol):
+            async with semaphore:
+                try:
+                    candles = await data_feed.fetch_candle_history(
+                        symbol, config.PRIMARY_TIMEFRAME, start_time, end_time
                     )
-                    if not state_store.is_duplicate(dedup_key):
-                        # Save to Neon before sending
-                        try:
-                            state_store.save_signal(signal)
-                        except Exception as e:
-                            logger.error("Failed to save signal to Neon: %s", e)
-                            # If Neon is down, still send; save later
-                            # Queue for later save
+                    return symbol, candles
+                except Exception:
+                    logger.exception("Candle fetch failed for %s", symbol)
+                    return symbol, []
 
-                        # Step 5: Send via Telegram
-                        try:
-                            telegram.send(signal)
-                            logger.info(
-                                "Signal sent for %s %s %s engine=%s",
-                                signal.symbol,
-                                signal.direction,
-                                signal.engine_name,
-                                signal.threshold,
-                            )
-                        except Exception as e:
-                            logger.error("Failed to send signal via Telegram: %s", e)
-                            # Keep in priority queue (newest first) until delivered. Never delete.
-                            state_store.queue_unsent(signal)
+        return await asyncio.gather(*(
+            fetch_one(symbol) for symbol in config.DEFAULT_SYMBOLS[:config.MAX_SYMBOLS]
+        ))
 
-        # Step 6: Clean up any processed state, check unsent queue
+    try:
+        import asyncio
+        histories = asyncio.run(fetch_histories())
+        evaluated = 0
+        for symbol, history in histories:
+            history.sort(key=lambda item: item.timestamp)
+            if len(history) < indicators.min_warmup:
+                logger.warning("Skipping %s: warm-up %d/%d candles", symbol, len(history), indicators.min_warmup)
+                continue
+            candle = history[-1]
+            if not candle.is_fresh or not IndicatorSuite.validate_candle(candle):
+                continue
+            indicator_values = indicators.compute_all(symbol, candle, history)
+            ctx = {
+                "candle": candle, "history": history, "indicators": indicator_values,
+                "timestamp": candle.timestamp, "symbol": symbol,
+                "direction": None, "previous_indicators": None,
+            }
+            results = engines.evaluate_all(symbol, ctx)
+            aggregate = orchestrator.aggregate(results, ctx)
+            for signal_item in aggregate.signals:
+                key = (signal_item.symbol, signal_item.engine_name, signal_item.direction, signal_item.candle_time)
+                if state_store.is_duplicate(key):
+                    continue
+                try:
+                    state_store.save_signal(signal_item)
+                except Exception:
+                    logger.exception("Signal persistence failed")
+                try:
+                    telegram.send(signal_item)
+                    state_store.mark_processed(key)
+                except Exception:
+                    logger.exception("Telegram delivery failed; queueing signal")
+                    state_store.queue_unsent(signal_item)
+            evaluated += 1
+        logger.info("Cycle complete: %d/%d symbols evaluated", evaluated, len(histories))
         state_store.process_unsent_queue(telegram)
-
-        # Step 7: Save state periodically
         state_store.save_state()
-
-    except Exception as e:
-        logger.error("Error in evaluation cycle: %s", e, exc_info=True)
+    except Exception:
+        logger.exception("Evaluation cycle failed")
+    finally:
+        try:
+            import asyncio
+            asyncio.run(data_feed.close())
+        except Exception:
+            logger.debug("Data feed cleanup skipped", exc_info=True)
 
 
 def main():
