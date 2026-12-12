@@ -18,6 +18,7 @@ import os
 
 from indicators import IndicatorResult
 from data_feed import Candle
+from engines import EngineResult
 
 logger = logging.getLogger("bot_a.engine.A1")
 
