@@ -66,14 +66,14 @@ class EngineSuite:
 
     def _init_engines(self):
         """Initialize all 8 engines."""
-        from .engines_a1 import EngineA1
-        from .engines_a2 import EngineA2
-        from .engines_a3 import EngineA3
-        from .engines_a4 import EngineA4
-        from .engines_a5 import EngineA5
-        from .engines_a6 import EngineA6
-        from .engines_a7 import EngineA7
-        from .engines_a8 import EngineA8
+        from engines_a1 import EngineA1
+        from engines_a2 import EngineA2
+        from engines_a3 import EngineA3
+        from engines_a4 import EngineA4
+        from engines_a5 import EngineA5
+        from engines_a6 import EngineA6
+        from engines_a7 import EngineA7
+        from engines_a8 import EngineA8
 
         self.engines = [
             EngineA1("A1", self.config),
@@ -105,7 +105,17 @@ class EngineSuite:
 
         for engine in self.engines:
             try:
-                result = engine.evaluate(candle, indicators_result)
+                history = ctx.get("history") or [candle]
+                previous = ctx.get("previous_indicators")
+                name = engine.__class__.__name__
+                if name in ("EngineA3", "EngineA4", "EngineA6", "EngineA8"):
+                    result = engine.evaluate(candle, history)
+                elif name == "EngineA7":
+                    result = engine.evaluate(candle, history, indicators_result)
+                elif name == "EngineA5":
+                    result = engine.evaluate(candle, indicators_result, previous)
+                else:
+                    result = engine.evaluate(candle, indicators_result)
                 if result is not None:
                     results.append(result)
             except Exception as e:
