@@ -11,7 +11,8 @@ import math
 from typing import Dict, Any, List, Optional, Tuple
 import numpy as np
 
-from indicators import IndicatorResult, Candle
+from indicators import IndicatorResult
+from data_feed import Candle
 
 logger = logging.getLogger("bot_a.engines")
 
