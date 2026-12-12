@@ -73,14 +73,14 @@ class IndicatorSuite:
         self.roc_short = 5
         self.roc_medium = 10
 
-    def compute_all(self, symbol: str, candle: Any) -> IndicatorResult:
+    def compute_all(self, symbol: str, candle: Any, candle_history: Optional[List[Any]] = None) -> IndicatorResult:
         """Compute all indicators for a single candle with its history.
 
         Must be called with a window of historical candles available.
         Returns IndicatorResult with all values.
         """
         # Get the candle history window
-        candle_history = self._get_candle_history(symbol, candle.timestamp)
+        candle_history = candle_history or self._get_candle_history(symbol, candle.timestamp)
         if candle_history is None or len(candle_history) < self.min_warmup:
             # Return NaN-filled result; engines should check for validity
             logger.warning("Insufficient warm-up candles for %s at %s", symbol, candle.timestamp)
