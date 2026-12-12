@@ -43,7 +43,7 @@ class Config:
     TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
     TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "")
     TELEGRAM_HMAC_SECRET: str = os.getenv("TELEGRAM_HMAC_SECRET", "change-this-secret")
-    EVAL_INTERVAL: int = max(5, int(os.getenv("EVAL_INTERVAL", "15")))
+    EVAL_INTERVAL: int = max(5, int(os.getenv("EVAL_INTERVAL", "60")))
     APP_VERSION: str = os.getenv("APP_VERSION", "1.0.1")
 
 config = Config()
