@@ -12,9 +12,11 @@ or illiquid prints."
 
 import logging
 import numpy as np
+import os
 from typing import Optional, Dict, Any
 
-from indicators import IndicatorResult, Candle
+from indicators import IndicatorResult
+from data_feed import Candle
 
 logger = logging.getLogger("bot_a.engine.A2")
 
@@ -33,7 +35,7 @@ class EngineA2:
         Returns EngineResult if conditions met, None otherwise.
         """
         try:
-            # Basic candle validity (already ensured by data pipeline, but double-check)
+            # Basic candle validity
             if candle.range <= 0:
                 return None
 
@@ -44,30 +46,25 @@ class EngineA2:
             atr = indicators.atr
 
             # Condition 1: Relative volume expansion
-            # "Relative-volume expansion": current volume vs average exceeds threshold
-            vol_expansion = rel_volume > self.rel_vol  # e.g., > 1.8x avg
+            vol_expansion = rel_volume > self.rel_vol
 
             # Condition 2: Price displacement — significant body relative to range
-            # Body must be a minimum percentage of the candle range
             body_pct = abs(candle_body) / candle_range if candle_range > 0 else 0
             strong_displacement = body_pct > (self.min_body_pct / 100.0)
 
             # Condition 3: Validate completed candle (no malformed/illiquid prints)
-            # Reject if body is tiny relative to range (doji-like, likely illiquid)
             if candle_range > 0 and abs(candle_body) / candle_range < 0.1:
                 logger.debug("A2: Rejecting — tiny body (%s) relative to range, possible illiquid print",
                              abs(candle_body) / candle_range)
                 return None
 
             # Condition 4: Price must have meaningful displacement from prior level
-# This is validated by the body size; we just ensure it's not a doji
             if not strong_displacement:
                 logger.debug("A2: Rejecting — insufficient displacement (body %s%%, min %s%%)",
                              body_pct * 100, self.min_body_pct)
                 return None
 
-            # Condition 5: Reject malformed OHLCV (already ensured by indicators.validate_candle,
-# but extra check here)
+            # Condition 5: Reject malformed OHLCV
             if candle.open > candle.high or candle.open < candle.low:
                 return None
 
