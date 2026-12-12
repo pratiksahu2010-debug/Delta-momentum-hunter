@@ -17,6 +17,7 @@ import json
 import time
 from typing import Any, List, Optional, Tuple, Dict
 from datetime import datetime, timezone
+from contextlib import closing
 
 logger = logging.getLogger("bot_a.state_store")
 
@@ -166,8 +167,9 @@ class StateStore:
             indicators_json = json.dumps(
                 getattr(signal, "indicators_ctx", {}) or {}, default=str
             )
-            with psycopg2.connect(self.neon_url) as conn:
-                with conn.cursor() as cursor:
+            with closing(psycopg2.connect(self.neon_url)) as conn:
+                with conn:
+                    with conn.cursor() as cursor:
                     cursor.execute(
                         """
                         INSERT INTO signals
@@ -227,8 +229,9 @@ class StateStore:
                     item = json.loads(raw)
                     try:
                         indicators_json = json.dumps(item.get("indicators", {}), default=str)
-                        with psycopg2.connect(self.neon_url) as conn:
-                            with conn.cursor() as cursor:
+                        with closing(psycopg2.connect(self.neon_url)) as conn:
+                            with conn:
+                                with conn.cursor() as cursor:
                                 cursor.execute(
                                     """
                                     INSERT INTO signals
