@@ -51,7 +51,7 @@ class TelegramAlerts:
 
         Opens: /fb?sid=...&v=...&sig=...
         """
-        base_url = os.environ.get("FEEDBACK_BASE_URL", "https://your-app.onrender.com/fb")
+        base_url = (os.environ.get("FEEDBACK_BASE_URL") or "https://delta-momentum-hunter.onrender.com/fb").rstrip("/")
 
         # Signal ID for tracking: use dedup key as base
         signal_id = f"{signal.symbol}:{signal.engine_name}:{signal.direction}:{signal.candle_time}"
