@@ -35,6 +35,10 @@ class Candle:
         self.symbol = symbol
 
     @property
+    def range(self) -> float:
+        return self.high - self.low
+
+    @property
     def timeframe(self) -> str:
         return "5m"
 
