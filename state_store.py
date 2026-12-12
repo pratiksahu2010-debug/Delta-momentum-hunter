@@ -170,19 +170,19 @@ class StateStore:
             with closing(psycopg2.connect(self.neon_url)) as conn:
                 with conn:
                     with conn.cursor() as cursor:
-                    cursor.execute(
-                        """
-                        INSERT INTO signals
-                            (symbol, engine_name, direction, candle_time, score,
-                             threshold, details, indicators)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                        """,
-                        (
-                            signal.symbol, signal.engine_name, signal.direction,
-                            signal.candle_time, signal.score, signal.threshold,
-                            signal.details, indicators_json,
+                        cursor.execute(
+                            """
+                            INSERT INTO signals
+                                (symbol, engine_name, direction, candle_time, score,
+                                 threshold, details, indicators)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (
+                                signal.symbol, signal.engine_name, signal.direction,
+                                signal.candle_time, signal.score, signal.threshold,
+                                signal.details, indicators_json,
+                            )
                         )
-                    )
             return True
         except Exception as e:
             logger.error("Neon save error: %s. Signal queued for later save.", e)
@@ -232,26 +232,26 @@ class StateStore:
                         with closing(psycopg2.connect(self.neon_url)) as conn:
                             with conn:
                                 with conn.cursor() as cursor:
-                                cursor.execute(
-                                    """
-                                    INSERT INTO signals
-                                        (symbol, engine_name, direction, candle_time, score,
-                                         threshold, details, indicators)
-                                    SELECT %s, %s, %s, %s, %s, %s, %s, %s
-                                    WHERE NOT EXISTS (
-                                        SELECT 1 FROM signals
-                                        WHERE symbol = %s AND engine_name = %s
-                                          AND direction = %s AND candle_time = %s
+                                    cursor.execute(
+                                        """
+                                        INSERT INTO signals
+                                            (symbol, engine_name, direction, candle_time, score,
+                                             threshold, details, indicators)
+                                        SELECT %s, %s, %s, %s, %s, %s, %s, %s
+                                        WHERE NOT EXISTS (
+                                            SELECT 1 FROM signals
+                                            WHERE symbol = %s AND engine_name = %s
+                                              AND direction = %s AND candle_time = %s
+                                        )
+                                        """,
+                                        (
+                                            item["symbol"], item["engine_name"], item["direction"],
+                                            item["candle_time"], item["score"], item["threshold"],
+                                            item["details"], indicators_json,
+                                            item["symbol"], item["engine_name"], item["direction"],
+                                            item["candle_time"],
+                                        )
                                     )
-                                    """,
-                                    (
-                                        item["symbol"], item["engine_name"], item["direction"],
-                                        item["candle_time"], item["score"], item["threshold"],
-                                        item["details"], indicators_json,
-                                        item["symbol"], item["engine_name"], item["direction"],
-                                        item["candle_time"],
-                                    )
-                                )
                         local.execute("DELETE FROM pending_signal_saves WHERE id = ?", (row_id,))
                         local.commit()
                     except Exception as e:
