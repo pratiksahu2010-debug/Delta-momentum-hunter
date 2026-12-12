@@ -30,16 +30,16 @@ class Config:
     )
     MAX_SYMBOLS = int(os.environ.get("DELTA_MAX_SYMBOLS", "100"))  # Cap at 100
 
-    # === Timeframe ===
-    PRIMARY_TIMEFRAME = os.environ.get("PRIMARY_TIMEFRAME", "5m")  # 5 minutes as per Bot A
-    CANDLE_INTERVAL_SECONDS = {
-        "1m": 60,
-        "5m": 300,
-        "15m": 900,
-        "1h": 3600,
-        "4h": 14400,
-        "1D": 86400,
-    }[PRIMARY_TIMEFRAME.split("m")[0] if "m" in PRIMARY_TIMEFRAME else "1D"]
+  # === Timeframe ===
+PRIMARY_TIMEFRAME = os.environ.get("PRIMARY_TIMEFRAME", "5m")  # 5 minutes as per Bot A
+CANDLE_INTERVAL_SECONDS = {
+    "1m": 60,
+    "5m": 300,
+    "15m": 900,
+    "1h": 3600,
+    "4h": 14400,
+    "1D": 86400,
+}.get(PRIMARY_TIMEFRAME, 300)  # default to 300 seconds (5m)
 
     # === Engines: Thresholds (configurable starting defaults) ===
     # Default alert threshold: one vote per evidence family; log score components, vetoes, rejection reasons
