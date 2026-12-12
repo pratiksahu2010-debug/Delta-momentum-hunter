@@ -132,6 +132,10 @@ class TelegramAlerts:
             }, timeout=10)
 
             if resp.status_code == 200:
+                logger.info(
+                    "Telegram signal delivered: %s %s engine=%s",
+                    signal.symbol, signal.direction, signal.engine_name,
+                )
                 return True
             elif resp.status_code == 429:  # Rate limited
                 logger.warning("Telegram rate limited (429). Will queue for retry.")
@@ -149,9 +153,12 @@ class TelegramAlerts:
         if not self.bot_token or not self.chat_id:
             return False
 
-        signal_id = signal_data.get("sid", "")
         direction = signal_data.get("direction", "LONG")
         score = signal_data.get("score", 0)
+        signal_id = signal_data.get("sid") or (
+            f"{signal_data.get('symbol', '')}_{signal_data.get('engine_name', '')}_"
+            f"{direction}_{signal_data.get('candle_time', 0)}"
+        )
 
         direction_emoji = "🟢" if direction == "LONG" else "🔴"
         is_late = signal_data.get("is_late", False)
@@ -205,7 +212,11 @@ class TelegramAlerts:
                 "reply_markup": json.dumps(keyboard),
                 "disable_web_page_preview": False,
             }, timeout=10)
-            return resp.status_code == 200
+            if resp.status_code == 200:
+                logger.info("Queued Telegram signal delivered: %s %s", signal_data.get("symbol"), direction)
+                return True
+            logger.error("Queued Telegram send failed: %s - %s", resp.status_code, resp.text)
+            return False
         except Exception as e:
             logger.error("Telegram raw send error: %s", e)
             return False
