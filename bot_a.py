@@ -162,6 +162,7 @@ def run_cycle():
             evaluated += 1
         logger.info("Cycle complete: %d/%d symbols evaluated", evaluated, len(histories))
         state_store.process_unsent_queue(telegram)
+        state_store.process_pending_saves()
         state_store.save_state()
     except Exception:
         logger.exception("Evaluation cycle failed")
