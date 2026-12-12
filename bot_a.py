@@ -168,11 +168,16 @@ def run_cycle():
                 )
                 continue
             candle = history[-1]
-            if not candle.is_fresh or not IndicatorSuite.validate_candle(candle):
+            candle_fresh = candle.is_fresh
+            candle_valid = IndicatorSuite.validate_candle(candle)
+            if not candle_fresh or not candle_valid:
                 stale_or_invalid += 1
                 logger.warning(
-                    "Skipping %s: latest candle stale or invalid (age=%ss)",
-                    symbol, candle.age_seconds,
+                    "Skipping %s: latest candle rejected (fresh=%s age=%ss valid=%s "
+                    "open=%s high=%s low=%s close=%s volume=%s timestamp=%s)",
+                    symbol, candle_fresh, candle.age_seconds, candle_valid,
+                    candle.open, candle.high, candle.low, candle.close,
+                    candle.volume, candle.timestamp,
                 )
                 continue
             indicator_values = indicators.compute_all(symbol, candle, history)
