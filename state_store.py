@@ -10,6 +10,7 @@ Handles:
 
 import sqlite3
 import os
+import tempfile
 import psycopg2
 from psycopg2.extras import execute_values
 import logging
@@ -28,6 +29,9 @@ class StateStore:
     def __init__(self, config: Any):
         self.config = config
         self.sqlite_path = config.SQLITE_PATH
+        if self.sqlite_path == ":memory:":
+            fd, self.sqlite_path = tempfile.mkstemp(prefix="delta_state_", suffix=".sqlite")
+            os.close(fd)
         self.neon_url = config.NEON_DB_URL
 
         # Initialize SQLite for local/ephemeral state
