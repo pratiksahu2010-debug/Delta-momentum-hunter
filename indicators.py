@@ -72,6 +72,8 @@ class IndicatorSuite:
         # ROC periods
         self.roc_short = 5
         self.roc_medium = 10
+        self.roc_5 = self.roc_short
+        self.roc_10 = self.roc_medium
 
     def compute_all(self, symbol: str, candle: Any, candle_history: Optional[List[Any]] = None) -> IndicatorResult:
         """Compute all indicators for a single candle with its history.
