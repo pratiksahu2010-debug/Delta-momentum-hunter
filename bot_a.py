@@ -120,9 +120,11 @@ def run_cycle():
                     logger.exception("Candle fetch failed for %s", symbol)
                     return symbol, []
 
-        return await asyncio.gather(*(
+        results = await asyncio.gather(*(
             fetch_one(symbol) for symbol in config.DEFAULT_SYMBOLS[:config.MAX_SYMBOLS]
         ))
+        await data_feed.close()
+        return results
 
     try:
         import asyncio
@@ -153,11 +155,14 @@ def run_cycle():
                 except Exception:
                     logger.exception("Signal persistence failed")
                 try:
-                    telegram.send(signal_item)
-                    state_store.mark_processed(key)
+                    delivered = telegram.send(signal_item)
+                    if not delivered:
+                        state_store.queue_unsent(signal_item)
                 except Exception:
                     logger.exception("Telegram delivery failed; queueing signal")
                     state_store.queue_unsent(signal_item)
+                finally:
+                    state_store.mark_processed(key)
             evaluated += 1
         logger.info("Cycle complete: %d/%d symbols evaluated", evaluated, len(histories))
         state_store.process_unsent_queue(telegram)
