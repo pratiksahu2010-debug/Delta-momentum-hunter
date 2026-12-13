@@ -59,11 +59,13 @@ class BacktestEngine:
         self.data_feed = data_feed
         self.engines = engines
         self.indicators = indicators
-        self.orchestrator = orchestrator or create_orchestrator(
-            getattr(engines, "config", None) or getattr(indicators, "config", None),
-            engines,
-            indicators,
+        runtime_config = (
+            getattr(engines, "config", None)
+            or getattr(indicators, "config", None)
         )
+        self.orchestrator = orchestrator
+        if self.orchestrator is None and runtime_config is not None and engines is not None and indicators is not None:
+            self.orchestrator = create_orchestrator(runtime_config, engines, indicators)
 
     def _await(self, value):
         if not inspect.isawaitable(value):
