@@ -101,6 +101,7 @@ def initialize():
 def run_cycle():
     """Fetch completed candles and evaluate the configured symbol universe."""
     global data_feed, indicators, engines, orchestrator, state_store, telegram, config
+    _WORKER_HEALTH.update({"state": "scanning", "last_error": None})
 
     async def fetch_histories():
         import asyncio
@@ -464,9 +465,13 @@ def run_cycle():
         state_store.process_notification_retries(telegram)
         state_store.process_pending_saves()
         state_store.save_state()
-    except Exception:
+    except Exception as exc:
+        _WORKER_HEALTH.update({"state": "error", "last_error": str(exc)})
         logger.exception("Evaluation cycle failed")
     finally:
+        _WORKER_HEALTH["last_cycle_at"] = __import__("time").time()
+        if _WORKER_HEALTH.get("state") == "scanning":
+            _WORKER_HEALTH.update({"state": "running", "last_error": None})
         try:
             import asyncio
             asyncio.run(data_feed.close())
@@ -602,12 +607,7 @@ def run_web_mode():
             logger.info("Background signal worker initialized")
             _WORKER_HEALTH.update({"state": "running", "last_error": None})
             while True:
-                try:
-                    run_cycle()
-                    _WORKER_HEALTH.update({"state": "running", "last_cycle_at": time.time(), "last_error": None})
-                except Exception as exc:
-                    _WORKER_HEALTH.update({"state": "error", "last_error": str(exc)})
-                    logger.exception("Background signal cycle crashed")
+                run_cycle()
                 time.sleep(config.EVAL_INTERVAL)
         except Exception as exc:
             _WORKER_HEALTH.update({"state": "error", "last_error": str(exc)})
