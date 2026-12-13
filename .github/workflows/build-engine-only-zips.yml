@@ -1,0 +1,30 @@
+name: Build engine-only ZIP packages
+
+on:
+  push:
+    branches:
+      - export/engine-only-zips
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install engine calculation dependencies
+        run: python -m pip install --upgrade pip numpy pandas
+      - name: Build separate engine-only archives
+        run: python .github/scripts/build_engine_zips.py
+      - name: Upload separate ZIPs
+        uses: actions/upload-artifact@v4
+        with:
+          name: delta-engine-only-zips
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
