@@ -1,0 +1,35 @@
+name: Test and package two independent bots
+on:
+  push:
+    branches: [package/two-independent-bots]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Test Momentum Hunter
+        working-directory: bots/momentum
+        run: |
+          python -m pip install -r requirements.txt
+          pytest -q
+      - name: Test Breakout & Structure Hunter
+        working-directory: bots/breakout
+        run: |
+          python -m pip install -r requirements.txt
+          pytest -q
+      - name: Create ZIP
+        run: |
+          mkdir -p dist
+          zip -qr dist/delta-two-independent-bots.zip bots/momentum bots/breakout bots/README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: delta-two-independent-bots
+          path: dist/delta-two-independent-bots.zip
+          if-no-files-found: error
+          retention-days: 14
