@@ -67,11 +67,38 @@ def handle_sigterm(signum, frame):
     sys.exit(0)
 
 
+def validate_production_config(cfg):
+    """Fail startup rather than silently run a bot that cannot persist or alert."""
+    required = {
+        "NEON_DB_URL": cfg.NEON_DB_URL,
+        "TELEGRAM_BOT_TOKEN": cfg.TELEGRAM_BOT_TOKEN,
+        "TELEGRAM_CHAT_ID": cfg.TELEGRAM_CHAT_ID,
+        "TELEGRAM_HMAC_SECRET": cfg.TELEGRAM_HMAC_SECRET,
+        "FEEDBACK_BASE_URL": os.getenv("FEEDBACK_BASE_URL", ""),
+        "STATS_SECRET_KEY": os.getenv("STATS_SECRET_KEY", ""),
+    }
+    missing = [key for key, value in required.items() if not str(value or "").strip()]
+    if missing:
+        raise RuntimeError("Missing required production environment variables: " + ", ".join(missing))
+    if cfg.ENGINE_GROUP not in EngineSuite.GROUPS:
+        raise RuntimeError("ENGINE_GROUP must be momentum or breakout")
+    if cfg.BOT_ID != cfg.ENGINE_GROUP:
+        raise RuntimeError("BOT_ID must match ENGINE_GROUP to isolate durable event keys")
+    if len(cfg.TELEGRAM_HMAC_SECRET) < 32:
+        raise RuntimeError("TELEGRAM_HMAC_SECRET must be at least 32 characters")
+    feedback_url = os.getenv("FEEDBACK_BASE_URL", "")
+    if not feedback_url.startswith("https://") or not feedback_url.rstrip("/").endswith("/fb"):
+        raise RuntimeError("FEEDBACK_BASE_URL must be this service's HTTPS URL ending in /fb")
+    if cfg.PRIMARY_TIMEFRAME != "5m":
+        raise RuntimeError("This production bot currently supports PRIMARY_TIMEFRAME=5m only")
+
+
 def initialize():
-    """Initialize all components."""
+    """Initialize all components after validating required production credentials."""
     global data_feed, indicators, engines, orchestrator, state_store, telegram, config
 
     config = get_config()
+    validate_production_config(config)
 
     # Initialize data feed (Delta India REST + WebSocket)
     data_feed = DataFeed(config)
