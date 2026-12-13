@@ -396,7 +396,7 @@ class BacktestEngine:
                 "net_expectancy_pct": sum(t.pnl_after_fees for t in items) / len(items),
                 "avg_win_pct": float(np.mean([t.pnl_after_fees for t in wins])) if wins else 0.0,
                 "avg_loss_pct": float(np.mean([t.pnl_after_fees for t in losses])) if losses else 0.0,
-                "profit_factor": gross_profit / gross_loss if gross_loss else (float("inf") if gross_profit else 0.0),
+                "profit_factor": gross_profit / gross_loss if gross_loss else (None if gross_profit else 0.0),
             }
 
         ordered = sorted(trades, key=lambda t: (t.exit_time, t.symbol, t.entry_time))
