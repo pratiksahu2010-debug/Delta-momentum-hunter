@@ -125,6 +125,18 @@ class Orchestrator:
             list(active_families), agg.engine_attribution
         )
 
+        # Emit one consolidated notification, not one Telegram message per engine.
+        # Keep the strongest engine as the representative and preserve attribution in its name/details.
+        representative = max(valid_results, key=lambda result: result.score)
+        representative.engine_name = "+".join(agg.engine_attribution)
+        representative.score = agg.combined_score
+        representative.details = (
+            f"Consolidated evidence from {', '.join(agg.engine_attribution)}; "
+            f"families={', '.join(sorted(active_families))}. "
+            + " | ".join(str(result.details) for result in valid_results)
+        )
+        agg.signals = [representative]
+
         return agg
 
     def format_alert(self, aggregated: AggregatedResult) -> str:
