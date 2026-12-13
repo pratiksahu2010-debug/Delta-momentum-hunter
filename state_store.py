@@ -224,7 +224,13 @@ class StateStore:
                                    (event_key,symbol,timeframe,direction,candle_time,
                                     setup_fingerprint,status,score,payload)
                                    VALUES (%s,%s,%s,%s,%s,%s,'reserved',%s,%s)
-                                   ON CONFLICT (event_key) DO NOTHING RETURNING event_key""",
+                                   ON CONFLICT (event_key) DO UPDATE
+                                   SET status='reserved', score=EXCLUDED.score,
+                                       payload=EXCLUDED.payload, updated_at=CURRENT_TIMESTAMP
+                                   WHERE notification_events.status='retry'
+                                      OR (notification_events.status='reserved'
+                                          AND notification_events.updated_at < CURRENT_TIMESTAMP - INTERVAL '2 minutes')
+                                   RETURNING event_key""",
                                 (event_key, signal.symbol, timeframe, signal.direction,
                                  int(signal.candle_time), fingerprint, float(signal.score), encoded))
                             if cursor.fetchone() is None:
@@ -373,6 +379,35 @@ class StateStore:
                 local.close()
         except Exception as e:
             logger.error("Failed to process pending Neon saves: %s", e)
+
+
+    def process_notification_retries(self, telegram_client: Any, limit: int = 50) -> None:
+        """Retry durable Neon outbox events after process/container restarts."""
+        if not self.neon_url:
+            return
+        try:
+            with closing(psycopg2.connect(self.neon_url)) as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        """SELECT event_key, payload FROM notification_events
+                           WHERE status='retry' ORDER BY updated_at ASC LIMIT %s""",
+                        (int(limit),))
+                    rows = cursor.fetchall()
+            for event_key, payload in rows:
+                try:
+                    signal_data = payload if isinstance(payload, dict) else json.loads(payload)
+                    signal_data["is_late"] = True
+                    if telegram_client.send_raw(signal_data):
+                        self.set_notification_status(event_key, "delivered")
+                    else:
+                        self.set_notification_status(event_key, "retry")
+                        break
+                except Exception as exc:
+                    logger.warning("Durable Telegram retry failed for %s: %s", event_key, exc)
+                    self.set_notification_status(event_key, "retry")
+                    break
+        except Exception as exc:
+            logger.error("Could not read durable notification retries: %s", exc)
 
     # --- Unsent Alert Queue (Telegram) ---
 
