@@ -355,6 +355,9 @@ def run_cycle():
         if flat_candidate_diagnostics:
             logger.info("Flat candidate samples: %s", ";".join(flat_candidate_diagnostics))
         outcome_histories = {symbol: history for symbol, history in histories}
+        updated_risk = state_store.update_risk_tracker_batch(outcome_histories)
+        if updated_risk:
+            logger.info("SL/TP tracker updated: %d signal records", updated_risk)
         updated_outcomes = state_store.update_signal_outcomes_batch(outcome_histories)
         if updated_outcomes:
             logger.info("Objective signal outcomes updated: %d", updated_outcomes)
