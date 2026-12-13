@@ -818,6 +818,24 @@ class StateStore:
                     )
                     outcome_row = cursor.fetchone()
                     cursor.execute(
+                        """SELECT
+                             COUNT(*) AS plans,
+                             COUNT(*) FILTER (WHERE indicators->>'risk_state'='sl_hit') AS sl_hits,
+                             COUNT(*) FILTER (WHERE indicators->>'risk_state' IN
+                               ('tp1_partial','breakeven_hit','tp2_hit')) AS tp1_hits,
+                             COUNT(*) FILTER (WHERE indicators->>'risk_state'='tp2_hit') AS tp2_hits,
+                             COUNT(*) FILTER (WHERE indicators->>'risk_state'='breakeven_hit') AS breakeven_exits,
+                             COUNT(*) FILTER (WHERE COALESCE((indicators->>'risk_terminal')::boolean,FALSE)) AS finalized,
+                             COUNT(*) FILTER (WHERE NOT COALESCE((indicators->>'risk_terminal')::boolean,FALSE)) AS active,
+                             AVG((indicators->>'risk_realized_r')::numeric) FILTER
+                               (WHERE COALESCE((indicators->>'risk_terminal')::boolean,FALSE)) AS avg_realized_r
+                           FROM signals
+                           WHERE created_at >=
+                             (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+                             AND indicators ? 'risk_sl'"""
+                    )
+                    risk_row = cursor.fetchone()
+                    cursor.execute(
                         """SELECT trim(engine_part) AS engine,
                                   COUNT(*) AS reviewed,
                                   COUNT(*) FILTER (WHERE feedback='good_entry') AS good_entry,
@@ -848,6 +866,17 @@ class StateStore:
             return {
                 "date_utc": datetime.now(timezone.utc).date().isoformat(),
                 "summary": summary,
+                "risk_tracking": {
+                    "plans_today": int(risk_row[0] or 0),
+                    "sl_hits": int(risk_row[1] or 0),
+                    "tp1_hits": int(risk_row[2] or 0),
+                    "tp2_hits": int(risk_row[3] or 0),
+                    "breakeven_exits_after_tp1": int(risk_row[4] or 0),
+                    "finalized": int(risk_row[5] or 0),
+                    "active": int(risk_row[6] or 0),
+                    "average_realized_r": round(float(risk_row[7] or 0), 4),
+                    "note": "Simulated candle-based outcomes; same-candle SL/TP ambiguity is resolved conservatively.",
+                },
                 "objective_outcomes": {
                     "completed_3c": int(outcome_row[0] or 0),
                     "completed_6c": int(outcome_row[1] or 0),
