@@ -211,19 +211,21 @@ def run_cycle():
                         state_store.set_notification_status(event_key, "delivered")
                     else:
                         state_store.set_notification_status(event_key, "retry")
-                        state_store.queue_unsent(signal_item, event_key=event_key)
+                        if not state_store.notification_is_neon_backed(event_key):
+                            state_store.queue_unsent(signal_item, event_key=event_key)
                 except Exception:
                     logger.exception("Telegram delivery failed; queueing signal")
                     state_store.set_notification_status(event_key, "retry")
-                    state_store.queue_unsent(signal_item, event_key=event_key)
+                    if not state_store.notification_is_neon_backed(event_key):
+                        state_store.queue_unsent(signal_item, event_key=event_key)
             evaluated += 1
         logger.info(
             "Cycle complete: evaluated=%d/%d empty=%d insufficient_warmup=%d stale_or_invalid=%d",
             evaluated, len(histories), empty_history, insufficient_history, stale_or_invalid,
         )
         # Durable Neon outbox survives Render restarts; local queue is a fast fallback.
-        state_store.process_notification_retries(telegram)
         state_store.process_unsent_queue(telegram)
+        state_store.process_notification_retries(telegram)
         state_store.process_pending_saves()
         state_store.save_state()
     except Exception:
