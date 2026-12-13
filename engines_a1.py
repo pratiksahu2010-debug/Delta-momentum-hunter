@@ -71,31 +71,34 @@ class EngineA1:
             # Condition 3: Meaningful volume expansion
             vol_expansion = rel_volume > self.vol_expansion
 
-            # Condition 4: Rising short-term ROC (confirmation)
-            roc_rising = roc_5 > 0 if not np.isnan(roc_5) else False
+            # Directional ROC confirmation is symmetric for LONG and SHORT.
+            roc_directional = (
+                (roc_5 > 0 and close_location > 0)
+                or (roc_5 < 0 and close_location < 0)
+            )
 
-            # ALL conditions must be met for LONG momentum explosion
+            # Require the medium ROC to agree with the short ROC when available.
+            roc_aligned = True
+            if not np.isnan(roc_10):
+                roc_aligned = (roc_5 > 0 and roc_10 > 0) or (roc_5 < 0 and roc_10 < 0)
+                if not roc_aligned:
+                    logger.debug(
+                        "A1: Suppressed — ROC5 (%s) and ROC10 (%s) disagree", roc_5, roc_10
+                    )
+
             conditions_met = (
                 acceleration_condition
                 and strong_body
                 and strong_close_loc
                 and vol_expansion
-                and roc_rising
+                and roc_directional
+                and roc_aligned
             )
-
-            # Avoid triggering on one isolated abnormal candle:
-            if not np.isnan(roc_10):
-                if roc_5 > 0 and roc_10 < 0:
-                    conditions_met = False
-                    logger.debug(
-                        "A1: Suppressed — ROC5 positive (%s) but ROC10 negative (%s), reversal detected",
-                        roc_5, roc_10,
-                    )
 
             if not conditions_met:
                 return None
 
-            # Determine direction based on close location and ROC sign
+            # Direction follows both the ROC sign and candle close location.
             direction = "LONG" if roc_5 > 0 and close_location > 0 else "SHORT"
 
             # Compute score (1-10 scale, normalized to 10)
@@ -108,8 +111,8 @@ class EngineA1:
                 score_components.append("strong close loc")
             if vol_expansion:
                 score_components.append("vol expansion")
-            if roc_rising:
-                score_components.append("ROC rising")
+            if roc_directional and roc_aligned:
+                score_components.append("ROC direction confirmed")
 
             base_score = 5.0
             component_bonus = len(score_components) * 1.0
