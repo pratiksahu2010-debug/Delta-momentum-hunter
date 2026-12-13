@@ -354,6 +354,10 @@ def run_cycle():
         )
         if flat_candidate_diagnostics:
             logger.info("Flat candidate samples: %s", ";".join(flat_candidate_diagnostics))
+        outcome_histories = {symbol: history for symbol, history in histories}
+        updated_outcomes = state_store.update_signal_outcomes_batch(outcome_histories)
+        if updated_outcomes:
+            logger.info("Objective signal outcomes updated: %d", updated_outcomes)
         evaluated = 0
         empty_history = 0
         insufficient_history = 0
@@ -388,8 +392,6 @@ def run_cycle():
                     candle.volume, candle.timestamp,
                 )
                 continue
-            # Update objective forward outcomes before skipping inactive latest prints.
-            state_store.update_signal_outcomes(symbol, history)
             if candle.range <= 0 and candle.volume <= 0:
                 no_movement += 1
                 trailing_flat = 0
