@@ -13,6 +13,9 @@ from engines_a4 import EngineA4
 from engines_a5 import EngineA5
 from engines_a6 import EngineA6
 from engines_a8 import EngineA8
+from backtest import BacktestConfig, BacktestEngine
+from engines import EngineSuite
+from indicators import IndicatorSuite
 
 
 def indicators(**overrides):
@@ -136,3 +139,77 @@ def test_a8_reads_daily_baseline_from_daily_candles_argument():
     ranges = engine._get_daily_ranges([], current_day + 300, daily)
     assert len(ranges) == 20
     assert all(value == 20 for value in ranges)
+
+
+
+def test_backtest_uses_next_open_and_counts_partial_exit_conservatively():
+    cfg = Config()
+    suite = EngineSuite(cfg)
+    indicator_suite = IndicatorSuite(cfg)
+    backtester = BacktestEngine(BacktestConfig(), None, suite, indicator_suite)
+    signal = type("Signal", (), {
+        "symbol": "BTCUSD",
+        "engine_name": "A1",
+        "direction": "LONG",
+        "indicators_ctx": {
+            "entry_price": 100.0,
+            "entry_atr": 1.0,
+            "risk_sl": 98.0,
+            "risk_tp1": 102.0,
+            "risk_tp2": 104.0,
+        },
+    })()
+    future = [
+        candle(600, 100, 102.5, 99.5, 102.0),
+        candle(900, 102, 105.0, 101.0, 104.0),
+    ]
+    trade = backtester._simulate_trade(signal, 100.0, 600, future, [])
+    assert trade is not None
+    assert trade.entry_price > 100.0  # adverse entry slippage
+    assert trade.exit_reason in ("tp2", "backtest_end_after_tp1", "sl_after_tp1")
+    assert trade.fees_paid > 0
+    assert trade.pnl_after_fees < trade.pnl_pct
+
+
+def test_backtest_stop_first_when_stop_and_target_hit_same_bar():
+    cfg = Config()
+    suite = EngineSuite(cfg)
+    indicator_suite = IndicatorSuite(cfg)
+    backtester = BacktestEngine(BacktestConfig(), None, suite, indicator_suite)
+    signal = type("Signal", (), {
+        "symbol": "BTCUSD",
+        "engine_name": "A3",
+        "direction": "LONG",
+        "indicators_ctx": {
+            "entry_price": 100.0,
+            "entry_atr": 1.0,
+            "risk_sl": 98.0,
+            "risk_tp1": 102.0,
+            "risk_tp2": 104.0,
+        },
+    })()
+    both_hit = candle(600, 100, 103, 97, 101)
+    trade = backtester._simulate_trade(signal, 100.0, 600, [both_hit], [])
+    assert trade is not None
+    assert trade.exit_reason == "sl_stop_first"
+    assert trade.pnl_after_fees < 0
+
+
+def test_backtest_metrics_compound_equity_and_split_direction():
+    cfg = Config()
+    backtester = BacktestEngine(
+        BacktestConfig(), None, EngineSuite(cfg), IndicatorSuite(cfg)
+    )
+    first = type("TradeRow", (), {
+        "pnl_after_fees": 0.10, "exit_time": 1, "symbol": "BTCUSD",
+        "entry_time": 0, "engine_name": "A1", "direction": "LONG",
+    })()
+    second = type("TradeRow", (), {
+        "pnl_after_fees": -0.05, "exit_time": 2, "symbol": "BTCUSD",
+        "entry_time": 1, "engine_name": "A3", "direction": "SHORT",
+    })()
+    metrics = backtester._compute_metrics([first, second])
+    assert metrics["total_trades"] == 2
+    assert metrics["direction_metrics"]["LONG"]["trades"] == 1
+    assert metrics["direction_metrics"]["SHORT"]["trades"] == 1
+    assert metrics["max_drawdown_pct"] > 0
