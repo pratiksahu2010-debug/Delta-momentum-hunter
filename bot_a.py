@@ -116,30 +116,67 @@ def run_cycle():
                     logger.exception("Candle fetch failed for %s", symbol)
                     return symbol, []
 
-        configured_symbols = list(config.DEFAULT_SYMBOLS[:config.MAX_SYMBOLS])
+        configured_symbols = list(dict.fromkeys(
+            str(symbol).strip().upper()
+            for symbol in config.DEFAULT_SYMBOLS[:config.MAX_SYMBOLS]
+            if str(symbol).strip()
+        ))
         products = await data_feed.fetch_products()
         if products:
-            live_symbols = {
-                str(product.get("symbol", "")).upper()
-                for product in products
-                if product.get("symbol")
+            live_products = [
+                product for product in products
+                if isinstance(product, dict) and product.get("symbol")
+            ]
+            live_by_symbol = {
+                str(product.get("symbol", "")).upper(): product
+                for product in live_products
             }
-            symbols = [symbol for symbol in configured_symbols if symbol.upper() in live_symbols]
-            unavailable = [symbol for symbol in configured_symbols if symbol.upper() not in live_symbols]
+            configured_live = [
+                symbol for symbol in configured_symbols
+                if symbol in live_by_symbol
+            ]
+            unavailable = [
+                symbol for symbol in configured_symbols
+                if symbol not in live_by_symbol
+            ]
+
+            # Keep the configured watchlist first, then fill remaining slots from
+            # Delta's live perpetual catalog. This makes MAX_SYMBOLS an actual
+            # universe cap rather than a slice of a short hard-coded list.
+            selected = list(configured_live)
+            selected_set = set(selected)
+            for product in live_products:
+                symbol = str(product.get("symbol", "")).strip().upper()
+                if not symbol or symbol in selected_set:
+                    continue
+                selected.append(symbol)
+                selected_set.add(symbol)
+                if len(selected) >= config.MAX_SYMBOLS:
+                    break
+            symbols = selected[:config.MAX_SYMBOLS]
             logger.info(
-                "Delta product discovery: %d/%d configured symbols are live perpetuals; live=%s; unavailable=%s",
-                len(symbols), len(configured_symbols), ",".join(symbols) or "none",
-                ",".join(unavailable) or "none",
+                "Delta symbol universe: selected=%d target=%d configured_live=%d "
+                "catalog_live=%d configured_unavailable=%s symbols=%s",
+                len(symbols), config.MAX_SYMBOLS, len(configured_live),
+                len(live_by_symbol), ",".join(unavailable) or "none",
+                ",".join(symbols),
             )
             if not symbols:
-                logger.error(
-                    "No configured symbols are currently live perpetuals; refusing to request stale/delisted symbols"
-                )
+                logger.error("Delta returned no live perpetual symbols; skipping scan")
                 await data_feed.close()
                 return []
+            if len(symbols) < config.MAX_SYMBOLS:
+                logger.warning(
+                    "Live perpetual catalog has only %d eligible symbols; target is %d",
+                    len(symbols), config.MAX_SYMBOLS,
+                )
         else:
-            logger.warning("Delta product discovery unavailable; using configured symbol list as temporary fallback")
-            symbols = configured_symbols
+            logger.warning(
+                "Delta product discovery unavailable; using %d configured symbols "
+                "as temporary fallback (target=%d)",
+                len(configured_symbols), config.MAX_SYMBOLS,
+            )
+            symbols = configured_symbols[:config.MAX_SYMBOLS]
 
         results = await asyncio.gather(*(
             fetch_one(symbol) for symbol in symbols
