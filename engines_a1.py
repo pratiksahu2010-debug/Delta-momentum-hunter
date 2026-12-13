@@ -57,8 +57,14 @@ class EngineA1:
                 logger.debug("A1: Invalid ROC_5 (%s)", roc_5)
                 return None
 
-            # Condition 1: Sharp ATR-normalized acceleration
-            atr_normalized_roc = abs(roc_5) / atr if atr > 0 else 0
+            # ROC is a percentage while ATR is an absolute price distance.
+            # Convert ROC back into price displacement before ATR normalization.
+            prior_close = candle.close / (1.0 + roc_5 / 100.0) if (1.0 + roc_5 / 100.0) > 0 else np.nan
+            if not np.isfinite(prior_close) or prior_close <= 0:
+                logger.debug("A1: Invalid implied prior close from ROC (%s)", roc_5)
+                return None
+            displacement = abs(float(candle.close) - prior_close)
+            atr_normalized_roc = displacement / atr
             acceleration_condition = atr_normalized_roc > self.atr_multiplier
 
             # Condition 2: Strong candle body/close location
@@ -122,7 +128,7 @@ class EngineA1:
             details = (
                 f"A1 Momentum Explosion: accel={acceleration_condition}, "
                 f"body_strength={body_strength:.2f}, close_loc={close_location:.2f}, "
-                f"rel_vol={rel_volume:.2f}, roc5={roc_5:.2f}%, dir={direction}"
+                f"rel_vol={rel_volume:.2f}, roc5={roc_5:.2f}%, displacement_atr={atr_normalized_roc:.2f}, dir={direction}"
             )
 
             timestamp = int(candle.timestamp)
