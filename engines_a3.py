@@ -106,8 +106,10 @@ class EngineA3:
             levels = None
             if self.use_pdh or self.use_pdl:
                 levels = self._get_prior_day_levels(candle, all_candles)
-            if (self.use_pwh or self.use_pwl) and levels is None:
-                levels = self._get_prior_week_levels(candle, all_candles)
+            if self.use_pwh or self.use_pwl:
+                weekly_levels = self._get_prior_week_levels(candle, all_candles)
+                if weekly_levels:
+                    levels = {**(levels or {}), **weekly_levels}
 
             if levels is None:
                 logger.debug("A3: Could not compute level values")
