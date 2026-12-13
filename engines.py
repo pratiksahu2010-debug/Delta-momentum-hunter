@@ -118,7 +118,7 @@ class EngineSuite:
                 elif name == "EngineA7":
                     result = engine.evaluate(candle, history, indicators_result)
                 elif name == "EngineA5":
-                    result = engine.evaluate(candle, indicators_result, previous)
+                    result = engine.evaluate(candle, indicators_result, previous, history)
                 else:
                     result = engine.evaluate(candle, indicators_result)
                 if result is not None:
