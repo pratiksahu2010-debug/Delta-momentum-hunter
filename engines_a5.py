@@ -54,29 +54,22 @@ class EngineA5:
         prev_bb_width = prev_indicators.bb_width
         prev_bb_percent = prev_indicators.bb_percent
 
-        was_not_squeezed = prev_bb_width > 0.15
-        squeeze_ended = bb_width > prev_bb_width * 1.5
+        # A release is valid only when the previous completed candle was
+        # compressed and the current completed candle expands materially.
+        was_squeezed = not np.isnan(prev_bb_width) and 0 < prev_bb_width < 0.15
+        squeeze_released = (
+            not np.isnan(bb_width)
+            and was_squeezed
+            and bb_width > prev_bb_width * 1.5
+            and bb_width >= 0.15
+        )
 
-        squeeze_present = self._detect_squeeze(indicators)
-
-        if not squeeze_present:
-            if was_not_squeezed and squeeze_ended and rel_volume > self.vol_breakout_mult:
-                if np.isnan(roc_5):
-                    return None
-                if roc_5 > 0:
-                    return "LONG"
-                elif roc_5 < 0:
-                    return "SHORT"
+        if not squeeze_released or rel_volume <= self.vol_breakout_mult or np.isnan(roc_5):
             return None
-
-        if was_not_squeezed and squeeze_ended and rel_volume > self.vol_breakout_mult:
-            if np.isnan(roc_5):
-                return None
-            if roc_5 > 0:
-                return "LONG"
-            elif roc_5 < 0:
-                return "SHORT"
-
+        if roc_5 > 0:
+            return "LONG"
+        if roc_5 < 0:
+            return "SHORT"
         return None
 
     def evaluate(self, candle: Candle, indicators: IndicatorResult,
