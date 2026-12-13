@@ -195,8 +195,11 @@ def run_cycle():
             results = engines.evaluate_all(symbol, ctx)
             aggregate = orchestrator.aggregate(results, ctx)
             for signal_item in aggregate.signals:
-                key = (signal_item.symbol, signal_item.engine_name, signal_item.direction, signal_item.candle_time)
-                if state_store.is_duplicate(key):
+                # One event per symbol/direction/completed candle, independent of engine attribution.
+                event_key = state_store.claim_notification(signal_item, config.PRIMARY_TIMEFRAME)
+                if event_key is None:
+                    logger.info("Duplicate notification suppressed: %s %s candle=%s",
+                                signal_item.symbol, signal_item.direction, signal_item.candle_time)
                     continue
                 try:
                     state_store.save_signal(signal_item)
@@ -204,13 +207,15 @@ def run_cycle():
                     logger.exception("Signal persistence failed")
                 try:
                     delivered = telegram.send(signal_item)
-                    if not delivered:
-                        state_store.queue_unsent(signal_item)
+                    if delivered:
+                        state_store.set_notification_status(event_key, "delivered")
+                    else:
+                        state_store.set_notification_status(event_key, "retry")
+                        state_store.queue_unsent(signal_item, event_key=event_key)
                 except Exception:
                     logger.exception("Telegram delivery failed; queueing signal")
-                    state_store.queue_unsent(signal_item)
-                finally:
-                    state_store.mark_processed(key)
+                    state_store.set_notification_status(event_key, "retry")
+                    state_store.queue_unsent(signal_item, event_key=event_key)
             evaluated += 1
         logger.info(
             "Cycle complete: evaluated=%d/%d empty=%d insufficient_warmup=%d stale_or_invalid=%d",
