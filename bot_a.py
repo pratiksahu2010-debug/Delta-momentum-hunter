@@ -181,10 +181,16 @@ def run_cycle():
                 )
                 continue
             indicator_values = indicators.compute_all(symbol, candle, history)
+            previous_indicator_values = None
+            if len(history) >= indicators.min_warmup + 1:
+                previous_candle = history[-2]
+                previous_indicator_values = indicators.compute_all(
+                    symbol, previous_candle, history[:-1]
+                )
             ctx = {
                 "candle": candle, "history": history, "indicators": indicator_values,
                 "timestamp": candle.timestamp, "symbol": symbol,
-                "direction": None, "previous_indicators": None,
+                "direction": None, "previous_indicators": previous_indicator_values,
             }
             results = engines.evaluate_all(symbol, ctx)
             aggregate = orchestrator.aggregate(results, ctx)
