@@ -135,7 +135,7 @@ def run_cycle():
                     return symbol, candles, daily_candles
                 except Exception:
                     logger.exception("Candle fetch failed for %s", symbol)
-                    return symbol, []
+                    return symbol, [], []
 
         configured_symbols = list(dict.fromkeys(
             str(symbol).strip().upper()
@@ -349,6 +349,7 @@ def run_cycle():
                 "candle": candle, "history": history, "indicators": indicator_values,
                 "timestamp": candle.timestamp, "symbol": symbol,
                 "direction": None, "previous_indicators": previous_indicator_values,
+                "daily_history": daily_history,
             }
             results = engines.evaluate_all(symbol, ctx)
             aggregate = orchestrator.aggregate(results, ctx)
