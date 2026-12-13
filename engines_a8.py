@@ -96,7 +96,11 @@ class EngineA8:
                 if day_start_ts <= c.timestamp <= candle.timestamp
             ]
 
-            if not current_day_candles:
+            if (
+                not current_day_candles
+                or min(c.timestamp for c in current_day_candles) > day_start_ts + 300
+            ):
+                logger.debug("A8: Incomplete developing UTC-day range; refusing partial range")
                 return None
 
             current_high = max(c.high for c in current_day_candles)
