@@ -174,6 +174,13 @@ class EngineA3:
                     crossed.append((direction, level_name, level))
             if not crossed:
                 return None
+            crossed_directions = {item[0] for item in crossed}
+            if len(crossed_directions) > 1:
+                logger.warning(
+                    "A3: Conflicting level crossings for %s at %s; suppressing",
+                    candle.symbol, candle.timestamp,
+                )
+                return None
 
             # If multiple levels cross on one candle, report the most significant
             # crossed level (the outermost level in the direction of travel).
