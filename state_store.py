@@ -376,7 +376,7 @@ class StateStore:
 
     # --- Unsent Alert Queue (Telegram) ---
 
-    def queue_unsent(self, signal: Any):
+    def queue_unsent(self, signal: Any, event_key: Optional[str] = None):
         """Queue a failed Telegram alert in SQLite for later retry."""
         try:
             # Mark late ones with original time (per main requirements)
@@ -389,7 +389,8 @@ class StateStore:
                 "threshold": signal.threshold,
                 "details": signal.details,
                 "original_time": int(time.time()),
-                "late": True
+                "late": True,
+                "event_key": event_key,
             }
             conn = sqlite3.connect(self.sqlite_path)
             cursor = conn.cursor()
@@ -423,6 +424,9 @@ class StateStore:
                     # Attempt send
                     success = telegram_client.send_raw(signal_data)
                     if success:
+                        event_key = signal_data.get("event_key")
+                        if event_key:
+                            self.set_notification_status(event_key, "delivered")
                         delivered_ids.append(row_id)
                     else:
                         # Stop processing queue if we hit rate limits again
