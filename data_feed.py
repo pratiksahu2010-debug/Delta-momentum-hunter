@@ -311,7 +311,7 @@ class DataFeed:
     async def fetch_historical(self, symbols: Optional[List[str]] = None) -> Dict[str, List[Candle]]:
         """Fetch historical candles for all symbols at startup (backfill)."""
         if symbols is None:
-            symbols = self.config.DEFAULT_SYMBOLS[:self.MAX_SYMBOLS]
+            symbols = self.config.DEFAULT_SYMBOLS[:self.config.MAX_SYMBOLS]
 
         results = {}
         for symbol in symbols:
