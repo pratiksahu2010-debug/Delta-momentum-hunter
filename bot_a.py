@@ -49,6 +49,7 @@ orchestrator = None
 state_store = None
 telegram = None
 config = None
+_WORKER_HEALTH = {"state": "starting", "last_cycle_at": None, "last_error": None}
 
 # Cached hybrid universe: 60 stable core markets + 40 rotating active markets.
 _UNIVERSE_CACHE = {"refreshed_at": 0, "core": [], "dynamic": [], "catalog_count": 0}
@@ -533,8 +534,18 @@ def run_web_mode():
 
     @app.route("/ping", methods=["GET", "HEAD"])
     def ping():
-        """Return HTTP 204, empty body. Used by external pingers every 5-10 minutes."""
-        return "", 204
+        """Return HTTP 200 and expose scanner heartbeat for external monitoring."""
+        from flask import jsonify
+        import time
+        last_cycle = _WORKER_HEALTH.get("last_cycle_at")
+        age = int(time.time() - last_cycle) if last_cycle else None
+        healthy = _WORKER_HEALTH.get("state") == "running" and age is not None and age <= max(900, config.EVAL_INTERVAL * 3 if config else 900)
+        return jsonify({
+            "status": "ok" if healthy else "degraded",
+            "worker": _WORKER_HEALTH.get("state"),
+            "last_cycle_age_seconds": age,
+            "last_error": _WORKER_HEALTH.get("last_error"),
+        }), 200 if healthy else 503
 
     @app.route("/run", methods=["POST"])
     def run_manual():
@@ -568,18 +579,38 @@ def run_web_mode():
             logger.exception("Feedback persistence failed")
             return "Could not save feedback", 503
 
+    @app.route("/stats", methods=["GET"])
+    def stats():
+        """Protected daily training/outcome report."""
+        from flask import request, jsonify
+        key = request.args.get("key", "")
+        expected = os.environ.get("STATS_SECRET_KEY", "")
+        if not expected or not hmac.compare_digest(key, expected):
+            return "Unauthorized", 401
+        if not state_store:
+            return jsonify({"status": "starting"}), 503
+        return jsonify(state_store.get_stats()), 200
+
     # Bind the HTTP port immediately; initialize the trading worker in the background.
     import threading
     import time
+    import hmac
 
     def worker():
         try:
             initialize()
             logger.info("Background signal worker initialized")
+            _WORKER_HEALTH.update({"state": "running", "last_error": None})
             while True:
-                run_cycle()
+                try:
+                    run_cycle()
+                    _WORKER_HEALTH.update({"state": "running", "last_cycle_at": time.time(), "last_error": None})
+                except Exception as exc:
+                    _WORKER_HEALTH.update({"state": "error", "last_error": str(exc)})
+                    logger.exception("Background signal cycle crashed")
                 time.sleep(config.EVAL_INTERVAL)
-        except Exception:
+        except Exception as exc:
+            _WORKER_HEALTH.update({"state": "error", "last_error": str(exc)})
             logger.exception("Background worker stopped during initialization")
 
     threading.Thread(target=worker, name="signal-worker", daemon=True).start()
