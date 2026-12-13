@@ -25,7 +25,7 @@ class EngineResult:
     __slots__ = (
         "engine_name", "symbol", "direction", "candle_time",
         "threshold", "score", "conditions_met", "details",
-        "timestamp", "should_send", "dedup_key",
+        "timestamp", "should_send", "dedup_key", "indicators_ctx",
     )
 
     def __init__(
@@ -39,6 +39,7 @@ class EngineResult:
         conditions_met: bool,
         details: str,
         timestamp: int,
+        indicators_ctx: Optional[Dict[str, Any]] = None,
     ):
         self.engine_name = engine_name
         self.symbol = symbol
@@ -49,6 +50,7 @@ class EngineResult:
         self.conditions_met = conditions_met
         self.details = details
         self.timestamp = timestamp
+        self.indicators_ctx = dict(indicators_ctx or {})
         # Dedup key: same symbol + engine + direction + candle time
         self.dedup_key = (symbol, engine_name, direction, candle_time)
 
