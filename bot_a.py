@@ -570,13 +570,22 @@ def run_web_mode():
         import time
         last_cycle = _WORKER_HEALTH.get("last_cycle_at")
         age = int(time.time() - last_cycle) if last_cycle else None
-        healthy = (_WORKER_HEALTH.get("state") == "running" and age is not None
-                   and age <= max(900, config.EVAL_INTERVAL * 3 if config else 900))
+        worker_state = _WORKER_HEALTH.get("state")
+        healthy = (
+            worker_state == "scanning"
+            or (worker_state == "running" and age is not None
+                and age <= max(900, config.EVAL_INTERVAL * 3 if config else 900))
+        )
+        active_engines = [
+            getattr(engine, "engine_name", engine.__class__.__name__)
+            for engine in getattr(engines, "engines", [])
+        ]
         return jsonify({
             "status": "ok" if healthy else "degraded",
             "bot_id": getattr(config, "BOT_ID", None),
             "engine_group": getattr(config, "ENGINE_GROUP", None),
-            "worker": _WORKER_HEALTH.get("state"),
+            "engines": active_engines,
+            "worker": worker_state,
             "last_cycle_age_seconds": age,
             "last_error": _WORKER_HEALTH.get("last_error"),
         }), 200 if healthy else 503
