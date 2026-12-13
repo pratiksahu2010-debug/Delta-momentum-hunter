@@ -93,7 +93,13 @@ class EngineSuite:
             "A5": EngineA5, "A6": EngineA6, "A7": EngineA7, "A8": EngineA8,
         }
         selected = self.GROUPS[group]
-        self.engines = [implementations[name](self.config) for name in selected]
+        self.engines = []
+        for name in selected:
+            engine = implementations[name](self.config)
+            # Engine classes intentionally keep strategy logic stateless; attach
+            # a stable ID for diagnostics, lookups and result attribution.
+            engine.engine_name = name
+            self.engines.append(engine)
         actual = tuple(engine.engine_name for engine in self.engines)
         if actual != selected:
             raise RuntimeError(f"Engine group mismatch: expected {selected}, got {actual}")
