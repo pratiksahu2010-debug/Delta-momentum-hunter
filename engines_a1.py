@@ -86,10 +86,11 @@ class EngineA1:
                 or (roc_signal < 0 and close_location < 0)
             )
 
-            # Require the medium ROC to agree with the short ROC when available.
+            # Keep the 5- and 10-bar trend directions aligned even when the
+            # selected acceleration window is 10 bars.
             roc_aligned = True
-            if not np.isnan(roc_10):
-                roc_aligned = (roc_signal > 0 and roc_10 > 0) or (roc_signal < 0 and roc_10 < 0)
+            if np.isfinite(roc_5) and np.isfinite(roc_10):
+                roc_aligned = (roc_5 > 0 and roc_10 > 0) or (roc_5 < 0 and roc_10 < 0)
                 if not roc_aligned:
                     logger.debug(
                         "A1: Suppressed — ROC5 (%s) and ROC10 (%s) disagree", roc_5, roc_10
