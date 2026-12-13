@@ -116,7 +116,9 @@ class EngineSuite:
                 elif name in ("EngineA4", "EngineA6"):
                     result = engine.evaluate(candle, history)
                 elif name == "EngineA7":
-                    result = engine.evaluate(candle, history, indicators_result)
+                    result = engine.evaluate(
+                        candle, history, indicators_result, ctx.get("daily_history")
+                    )
                 elif name == "EngineA5":
                     result = engine.evaluate(candle, indicators_result, previous, history)
                 else:
