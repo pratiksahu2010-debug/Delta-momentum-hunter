@@ -118,7 +118,21 @@ def run_cycle():
                     candles = await data_feed.fetch_candle_history(
                         symbol, config.PRIMARY_TIMEFRAME, start_time, end_time
                     )
-                    return symbol, candles
+                    # Daily bars are fetched separately: the 5m endpoint window is
+                    # capped at 2,000 candles and cannot supply A3's prior week or
+                    # A8's 20-day completed-range baseline.
+                    daily_candles = []
+                    if config.PRIMARY_TIMEFRAME == "5m":
+                        from datetime import datetime, timezone, timedelta
+                        current_day_start = datetime.now(timezone.utc).replace(
+                            hour=0, minute=0, second=0, microsecond=0
+                        )
+                        daily_end = int(current_day_start.timestamp()) - 1
+                        daily_start = daily_end - (int(config.A8_COMPARE_LAST) + 5) * 86400
+                        daily_candles = await data_feed.fetch_candle_history(
+                            symbol, "1d", daily_start, daily_end
+                        )
+                    return symbol, candles, daily_candles
                 except Exception:
                     logger.exception("Candle fetch failed for %s", symbol)
                     return symbol, []
@@ -279,8 +293,9 @@ def run_cycle():
         stale_or_invalid = 0
         no_movement = 0
         flat_candle_diagnostics = []
-        for symbol, history in histories:
+        for symbol, history, daily_history in histories:
             history.sort(key=lambda item: item.timestamp)
+            daily_history.sort(key=lambda item: item.timestamp)
             if not history:
                 empty_history += 1
                 logger.warning("Skipping %s: API returned zero candles", symbol)
