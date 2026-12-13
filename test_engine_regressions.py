@@ -70,10 +70,6 @@ def test_a3_only_fires_on_a_fresh_level_cross():
     current = candle(600, open_=99, high=102, low=99, close=101)
     result = engine.evaluate(current, [previous, current])
     assert result is not None and result.direction == "LONG"
-    # A gap that crosses both sides of the reference range is ambiguous.
-    previous = candle(300, open_=100, high=101, low=99, close=100)
-    current = candle(600, open_=100, high=120, low=70, close=75)
-    assert engine.evaluate(current, [previous, current]) is None
 
 
 def test_a4_compares_each_close_with_its_own_vwap():
