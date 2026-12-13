@@ -74,6 +74,37 @@ class BacktestEngine:
             return asyncio.run(value)
         raise RuntimeError("BacktestEngine.run is synchronous; call it outside an active event loop")
 
+    async def _fetch_pair_async(self, symbol: str, five_start: int, daily_start: int,
+                                end: int):
+        """Fetch both resolutions in one event loop and close the shared HTTP session."""
+        async def maybe_await(value):
+            return await value if inspect.isawaitable(value) else value
+
+        try:
+            five = await maybe_await(
+                self.data_feed.fetch_candle_history(symbol, "5m", five_start, end)
+            )
+            daily = await maybe_await(
+                self.data_feed.fetch_candle_history(symbol, "1d", daily_start, end)
+            )
+            return list(five or []), list(daily or [])
+        finally:
+            close = getattr(self.data_feed, "close", None)
+            if close is not None:
+                await maybe_await(close())
+
+    @staticmethod
+    def _normalize_candles(rows, symbol: str, start: int, end: int) -> List[Candle]:
+        deduped = {}
+        for bar in rows or []:
+            if (
+                isinstance(bar, Candle)
+                and int(start) <= int(bar.timestamp) <= int(end)
+                and IndicatorSuite.validate_candle(bar)
+            ):
+                deduped[int(bar.timestamp)] = bar
+        return [deduped[key] for key in sorted(deduped)]
+
     def _fetch(self, symbol: str, interval: str, start: int, end: int) -> List[Candle]:
         rows = self._await(self.data_feed.fetch_candle_history(symbol, interval, start, end))
         rows = list(rows or [])
@@ -112,14 +143,16 @@ class BacktestEngine:
     def _backtest_symbol(self, symbol: str, start_time: int, end_time: int) -> List[Trade]:
         # Warmup candles are fetched before the requested measurement window.
         warmup_start = max(0, int(start_time) - self.config.min_warmup_candles * 300)
-        candles = self._fetch(symbol, "5m", warmup_start, end_time)
+        day_start = (int(start_time) // 86400) * 86400
+        daily_start = max(0, day_start - 35 * 86400)
+        five_rows, daily_rows = self._await(
+            self._fetch_pair_async(symbol, warmup_start, daily_start, end_time)
+        )
+        candles = self._normalize_candles(five_rows, symbol, warmup_start, end_time)
+        daily = self._normalize_candles(daily_rows, symbol, daily_start, end_time)
         if len(candles) < self.config.min_warmup_candles + 2:
             logger.warning("Insufficient 5m history for %s: %d candles", symbol, len(candles))
             return []
-
-        day_start = (int(start_time) // 86400) * 86400
-        daily_start = max(0, day_start - 35 * 86400)
-        daily = self._fetch(symbol, "1d", daily_start, end_time)
         trades: List[Trade] = []
         next_available_index = self.config.min_warmup_candles
 
