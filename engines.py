@@ -52,8 +52,9 @@ class EngineResult:
         # Dedup key: same symbol + engine + direction + candle time
         self.dedup_key = (symbol, engine_name, direction, candle_time)
 
-        # Derived: should_send based on score vs threshold
-        self.should_send = score >= threshold
+        # A high score alone is insufficient: the engine must satisfy its own
+        # conditions as well as the configured score threshold.
+        self.should_send = bool(conditions_met) and float(score) >= float(threshold)
 
 
 class EngineSuite:
