@@ -66,80 +66,55 @@ class EngineA4:
             return None
 
     def evaluate(self, candle: Candle, all_candles: List[Candle]) -> Optional[EngineResult]:
-        """Evaluate A4 VWAP Reclaim/Rejection."""
+        """Detect a true close-to-close VWAP cross using each candle's own VWAP."""
         try:
-            vwap = self._compute_vwap(all_candles, candle)
-
-            if vwap is None or np.isnan(vwap) or vwap <= 0:
-                logger.debug("A4: Could not compute valid VWAP")
-                return None
-
-            candle_close = candle.close
-            price_below_vwap = candle_close < vwap
-            price_above_vwap = candle_close > vwap
-
-            long_triggered = False
-            short_triggered = False
-            direction = ""
-            quality = ""
-
-            vwap_below_count = 0
-            vwap_above_count = 0
-
-            for c in all_candles[-10:]:
-                if c.close < vwap:
-                    vwap_below_count += 1
-                elif c.close > vwap:
-                    vwap_above_count += 1
-
-            if price_above_vwap and vwap_below_count > 0:
-                above_pct = (candle_close - vwap) / vwap if vwap > 0 else 0
-                if above_pct > self.reclaim_threshold:
-                    long_triggered = True
-                    direction = "LONG"
-                    quality = "reclaim"
-                else:
-                    logger.debug("A4: LONG not triggered — barely above VWAP (%s%%)",
-                                 above_pct * 100)
-
-            if price_below_vwap and vwap_above_count > 0:
-                below_pct = (vwap - candle_close) / vwap if vwap > 0 else 0
-                if below_pct > self.reclaim_threshold:
-                    short_triggered = True
-                    direction = "SHORT"
-                    quality = "rejection"
-                else:
-                    logger.debug("A4: SHORT not triggered — barely below VWAP (%s%%)",
-                                 below_pct * 100)
-
-            if not long_triggered and not short_triggered:
-                return None
-
-            score = 8.0
-            if score > 10.0:
-                score = 10.0
-
-            details = (
-                f"A4 VWAP {'Reclaim' if long_triggered else 'Rejection'}: "
-                f"close={candle_close:.2f}, vwap={vwap:.2f}, dir={direction}, "
-                f"quality={quality}"
+            ordered = sorted(
+                [bar for bar in all_candles if int(bar.timestamp) <= int(candle.timestamp)],
+                key=lambda bar: bar.timestamp,
             )
+            if not ordered or ordered[-1].timestamp != candle.timestamp:
+                return None
+            current_vwap = self._compute_vwap(ordered, candle)
+            if current_vwap is None or not np.isfinite(current_vwap) or current_vwap <= 0:
+                return None
+
+            target_day = datetime.fromtimestamp(candle.timestamp, tz=timezone.utc).date()
+            day_bars = [
+                bar for bar in ordered
+                if datetime.fromtimestamp(bar.timestamp, tz=timezone.utc).date() == target_day
+            ]
+            if len(day_bars) < max(2, self.vwap_lookback):
+                return None
+            previous = day_bars[-2]
+            previous_vwap = self._compute_vwap(day_bars[:-1], previous)
+            if previous_vwap is None or not np.isfinite(previous_vwap) or previous_vwap <= 0:
+                return None
+
+            long_cross = previous.close <= previous_vwap and candle.close > current_vwap
+            short_cross = previous.close >= previous_vwap and candle.close < current_vwap
+            if long_cross:
+                extension = (candle.close - current_vwap) / current_vwap
+                direction, quality = "LONG", "reclaim"
+            elif short_cross:
+                extension = (current_vwap - candle.close) / current_vwap
+                direction, quality = "SHORT", "rejection"
+            else:
+                return None
+            if extension < self.reclaim_threshold:
+                return None
 
             timestamp = int(candle.timestamp)
-            threshold = self._get_threshold(direction)
-
             return EngineResult(
-                engine_name="A4",
-                symbol=candle.symbol,
-                direction=direction,
-                candle_time=timestamp,
-                threshold=threshold,
-                score=score,
-                conditions_met=(long_triggered or short_triggered),
-                details=details,
+                engine_name="A4", symbol=candle.symbol, direction=direction,
+                candle_time=timestamp, threshold=self._get_threshold(direction),
+                score=8.0, conditions_met=True,
+                details=(
+                    f"A4 VWAP {quality}: previous_close={previous.close:.8g}, "
+                    f"previous_vwap={previous_vwap:.8g}, close={candle.close:.8g}, "
+                    f"vwap={current_vwap:.8g}, extension={extension:.4%}"
+                ),
                 timestamp=timestamp,
             )
-
         except Exception as e:
             logger.error("A4 evaluation error: %s", e, exc_info=True)
             return None
