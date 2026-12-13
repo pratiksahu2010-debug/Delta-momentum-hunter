@@ -268,6 +268,7 @@ def run_cycle():
         # event loop so the shared aiohttp session is never reused across loops.
         active_histories = []
         candidate_flat_count = 0
+        candidate_flat_traded_count = 0
         candidate_stale_count = 0
         flat_candidate_diagnostics = []
         for symbol, history in candidate_histories:
@@ -278,7 +279,7 @@ def run_cycle():
             if not latest.is_fresh or not IndicatorSuite.validate_candle(latest):
                 candidate_stale_count += 1
                 continue
-            if latest.range <= 0:
+            if latest.range <= 0 and latest.volume <= 0:
                 candidate_flat_count += 1
                 if len(flat_candidate_diagnostics) < 20:
                     trailing_flat = 0
@@ -290,6 +291,10 @@ def run_cycle():
                         f"{symbol}(vol={latest.volume:g},flat_run={trailing_flat})"
                     )
                 continue
+            if latest.range <= 0:
+                # Flat-price candles with real traded volume are still live prints;
+                # let the existing engines inspect them rather than discarding them.
+                candidate_flat_traded_count += 1
             active_histories.append((symbol, history))
             if len(active_histories) >= config.MAX_SYMBOLS:
                 break
@@ -297,9 +302,20 @@ def run_cycle():
         daily_histories = await fetch_daily_histories(
             [symbol for symbol, _ in active_histories]
         )
+        daily_lengths = [len(rows) for rows in daily_histories.values()]
+        daily_complete = sum(
+            1 for count in daily_lengths if count >= int(config.A8_COMPARE_LAST)
+        )
+        logger.info(
+            "Daily baseline coverage: symbols=%d complete_%dd=%d min_bars=%d max_bars=%d",
+            len(daily_lengths), int(config.A8_COMPARE_LAST), daily_complete,
+            min(daily_lengths) if daily_lengths else 0,
+            max(daily_lengths) if daily_lengths else 0,
+        )
         await data_feed.close()
         return (active_histories, daily_histories, len(candidate_histories),
-                candidate_flat_count, candidate_stale_count, flat_candidate_diagnostics)
+                candidate_flat_count, candidate_flat_traded_count,
+                candidate_stale_count, flat_candidate_diagnostics)
 
     async def fetch_daily_histories(active_symbols):
         import asyncio
@@ -326,12 +342,13 @@ def run_cycle():
     try:
         import asyncio
         (histories, daily_histories, candidate_count, candidate_flat_count,
-         candidate_stale_count, flat_candidate_diagnostics) = asyncio.run(fetch_histories())
+         candidate_flat_traded_count, candidate_stale_count,
+         flat_candidate_diagnostics) = asyncio.run(fetch_histories())
         logger.info(
             "Active universe filter: candidates=%d active_selected=%d target=%d "
-            "flat_latest=%d stale_or_invalid=%d",
+            "flat_no_volume=%d flat_with_volume=%d stale_or_invalid=%d",
             candidate_count, len(histories), config.MAX_SYMBOLS,
-            candidate_flat_count, candidate_stale_count,
+            candidate_flat_count, candidate_flat_traded_count, candidate_stale_count,
         )
         if flat_candidate_diagnostics:
             logger.info("Flat candidate samples: %s", ";".join(flat_candidate_diagnostics))
@@ -369,7 +386,7 @@ def run_cycle():
                     candle.volume, candle.timestamp,
                 )
                 continue
-            if candle.range <= 0:
+            if candle.range <= 0 and candle.volume <= 0:
                 no_movement += 1
                 trailing_flat = 0
                 last_moving_candle = None
@@ -429,9 +446,10 @@ def run_cycle():
             evaluated += 1
         logger.info(
             "Cycle complete: evaluated=%d/%d active_selected=%d candidates=%d empty=%d "
-            "insufficient_warmup=%d stale_or_invalid=%d flat_candidates=%d",
+            "insufficient_warmup=%d stale_or_invalid=%d flat_no_volume=%d flat_with_volume=%d",
             evaluated, config.MAX_SYMBOLS, len(histories), candidate_count,
-            empty_history, insufficient_history, stale_or_invalid, no_movement,
+            empty_history, insufficient_history, stale_or_invalid,
+            no_movement, candidate_flat_traded_count,
         )
         if flat_candle_diagnostics:
             logger.info(
