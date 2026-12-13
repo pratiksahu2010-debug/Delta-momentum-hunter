@@ -221,6 +221,8 @@ def run_cycle():
             "Cycle complete: evaluated=%d/%d empty=%d insufficient_warmup=%d stale_or_invalid=%d",
             evaluated, len(histories), empty_history, insufficient_history, stale_or_invalid,
         )
+        # Durable Neon outbox survives Render restarts; local queue is a fast fallback.
+        state_store.process_notification_retries(telegram)
         state_store.process_unsent_queue(telegram)
         state_store.process_pending_saves()
         state_store.save_state()
