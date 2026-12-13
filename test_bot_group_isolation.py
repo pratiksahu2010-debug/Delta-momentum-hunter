@@ -8,6 +8,7 @@ import pytest
 from config import Config
 from engines import EngineSuite
 from state_store import StateStore
+from bot_a import validate_production_config
 
 
 @pytest.mark.parametrize(
@@ -64,3 +65,34 @@ def test_notification_identity_changes_for_new_candle():
     second, _ = store.notification_identity(signal, "5m")
 
     assert first != second
+
+
+def test_production_config_requires_persistence_alerts_and_service_urls(monkeypatch):
+    cfg = replace(
+        Config(),
+        ENGINE_GROUP="momentum",
+        BOT_ID="momentum",
+        NEON_DB_URL="postgresql://user:pass@example.test/db?sslmode=require",
+        TELEGRAM_BOT_TOKEN="123456:test-token",
+        TELEGRAM_CHAT_ID="123456",
+        TELEGRAM_HMAC_SECRET="x" * 40,
+    )
+    monkeypatch.setenv("FEEDBACK_BASE_URL", "https://momentum-hunter.onrender.com/fb")
+    monkeypatch.setenv("STATS_SECRET_KEY", "y" * 40)
+    validate_production_config(cfg)
+
+
+def test_production_config_fails_closed_when_telegram_is_missing(monkeypatch):
+    cfg = replace(
+        Config(),
+        ENGINE_GROUP="momentum",
+        BOT_ID="momentum",
+        NEON_DB_URL="postgresql://user:pass@example.test/db?sslmode=require",
+        TELEGRAM_BOT_TOKEN="",
+        TELEGRAM_CHAT_ID="123456",
+        TELEGRAM_HMAC_SECRET="x" * 40,
+    )
+    monkeypatch.setenv("FEEDBACK_BASE_URL", "https://momentum-hunter.onrender.com/fb")
+    monkeypatch.setenv("STATS_SECRET_KEY", "y" * 40)
+    with pytest.raises(RuntimeError, match="TELEGRAM_BOT_TOKEN"):
+        validate_production_config(cfg)
