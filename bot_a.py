@@ -261,7 +261,43 @@ def run_cycle():
                 len(symbols), config.MAX_SYMBOLS,
             )
 
-        return await asyncio.gather(*(fetch_one(symbol) for symbol in symbols))
+        candidate_histories = await asyncio.gather(*(fetch_one(symbol) for symbol in symbols))
+        # Select active markets before fetching daily baselines, all on this same
+        # event loop so the shared aiohttp session is never reused across loops.
+        active_histories = []
+        candidate_flat_count = 0
+        candidate_stale_count = 0
+        flat_candidate_diagnostics = []
+        for symbol, history in candidate_histories:
+            history.sort(key=lambda item: item.timestamp)
+            if not history or len(history) < indicators.min_warmup:
+                continue
+            latest = history[-1]
+            if not latest.is_fresh or not IndicatorSuite.validate_candle(latest):
+                candidate_stale_count += 1
+                continue
+            if latest.range <= 0:
+                candidate_flat_count += 1
+                if len(flat_candidate_diagnostics) < 20:
+                    trailing_flat = 0
+                    for prior in reversed(history):
+                        if prior.range > 0:
+                            break
+                        trailing_flat += 1
+                    flat_candidate_diagnostics.append(
+                        f"{symbol}(vol={latest.volume:g},flat_run={trailing_flat})"
+                    )
+                continue
+            active_histories.append((symbol, history))
+            if len(active_histories) >= config.MAX_SYMBOLS:
+                break
+
+        daily_histories = await fetch_daily_histories(
+            [symbol for symbol, _ in active_histories]
+        )
+        await data_feed.close()
+        return (active_histories, daily_histories, len(candidate_histories),
+                candidate_flat_count, candidate_stale_count, flat_candidate_diagnostics)
 
     async def fetch_daily_histories(active_symbols):
         import asyncio
@@ -287,46 +323,16 @@ def run_cycle():
 
     try:
         import asyncio
-        candidate_histories = asyncio.run(fetch_histories())
-        # Select from a turnover-ranked reserve using actual latest 5m candle activity.
-        # Flat prints remain valid data, but cannot be a current directional entry.
-        histories = []
-        candidate_flat_count = 0
-        candidate_stale_count = 0
-        flat_candidate_diagnostics = []
-        for symbol, history in candidate_histories:
-            history.sort(key=lambda item: item.timestamp)
-            if not history or len(history) < indicators.min_warmup:
-                continue
-            latest = history[-1]
-            if not latest.is_fresh or not IndicatorSuite.validate_candle(latest):
-                candidate_stale_count += 1
-                continue
-            if latest.range <= 0:
-                candidate_flat_count += 1
-                if len(flat_candidate_diagnostics) < 20:
-                    trailing_flat = 0
-                    for prior in reversed(history):
-                        if prior.range > 0:
-                            break
-                        trailing_flat += 1
-                    flat_candidate_diagnostics.append(
-                        f"{symbol}(vol={latest.volume:g},flat_run={trailing_flat})"
-                    )
-                continue
-            histories.append((symbol, history))
-            if len(histories) >= config.MAX_SYMBOLS:
-                break
-
+        (histories, daily_histories, candidate_count, candidate_flat_count,
+         candidate_stale_count, flat_candidate_diagnostics) = asyncio.run(fetch_histories())
         logger.info(
             "Active universe filter: candidates=%d active_selected=%d target=%d "
             "flat_latest=%d stale_or_invalid=%d",
-            len(candidate_histories), len(histories), config.MAX_SYMBOLS,
+            candidate_count, len(histories), config.MAX_SYMBOLS,
             candidate_flat_count, candidate_stale_count,
         )
         if flat_candidate_diagnostics:
             logger.info("Flat candidate samples: %s", ";".join(flat_candidate_diagnostics))
-        daily_histories = asyncio.run(fetch_daily_histories([symbol for symbol, _ in histories]))
         evaluated = 0
         empty_history = 0
         insufficient_history = 0
@@ -422,7 +428,7 @@ def run_cycle():
         logger.info(
             "Cycle complete: evaluated=%d/%d active_selected=%d candidates=%d empty=%d "
             "insufficient_warmup=%d stale_or_invalid=%d flat_candidates=%d",
-            evaluated, config.MAX_SYMBOLS, len(histories), len(candidate_histories),
+            evaluated, config.MAX_SYMBOLS, len(histories), candidate_count,
             empty_history, insufficient_history, stale_or_invalid, no_movement,
         )
         if flat_candle_diagnostics:
