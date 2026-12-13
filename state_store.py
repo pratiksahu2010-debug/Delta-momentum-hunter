@@ -599,18 +599,18 @@ class StateStore:
                     )
                     summary_row = cursor.fetchone()
                     cursor.execute(
-                        """SELECT trim(engine_name_part) AS engine,
+                        """SELECT trim(engine_part) AS engine,
                                   COUNT(*) AS reviewed,
                                   COUNT(*) FILTER (WHERE feedback='good_entry') AS good_entry,
                                   COUNT(*) FILTER (WHERE feedback='too_early') AS too_early,
                                   COUNT(*) FILTER (WHERE feedback='too_late') AS too_late,
                                   COUNT(*) FILTER (WHERE feedback='bad_signal') AS bad_signal
                            FROM signals
-                           CROSS JOIN LATERAL regexp_split_to_table(engine_name, E'\\\\+') AS engine_name_part
+                           CROSS JOIN LATERAL regexp_split_to_table(engine_name, E'\\\\+') AS engine_parts(engine_part)
                            WHERE created_at >=
                              (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
                              AND feedback IS NOT NULL
-                           GROUP BY trim(engine_name_part)
+                           GROUP BY trim(engine_part)
                            ORDER BY reviewed DESC, engine ASC"""
                     )
                     engine_rows = cursor.fetchall()
