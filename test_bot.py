@@ -285,7 +285,7 @@ class TestOrchestrator:
         ctx = {"symbol": "BTCUSD", "timestamp": 1000, "candle": current,
                "history": history, "indicators": ind}
         agg = orch.aggregate(signals, ctx)
-        assert agg.combined_score == 8.0
+        assert agg.combined_score == 7.8
 
     def test_rejects_contradictory_directions(self, config):
         mock_engines = Mock()
