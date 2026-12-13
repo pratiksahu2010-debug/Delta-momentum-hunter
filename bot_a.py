@@ -140,6 +140,11 @@ def run_cycle():
             )
         else:
             products = await data_feed.fetch_products()
+            tickers = await data_feed.fetch_tickers() if products else []
+            ticker_by_symbol = {
+                str(ticker.get("symbol", "")).strip().upper(): ticker
+                for ticker in tickers
+            }
             if products:
                 live_products = [
                     product for product in products
@@ -159,16 +164,19 @@ def run_cycle():
                 ]
 
                 def activity_score(product):
-                    # Delta product payloads vary by market; prefer quote turnover,
-                    # then 24h/base volume. Missing metrics retain catalogue order.
-                    for field in ("turnover_24h", "turnover", "quote_volume",
-                                  "volume_24h", "volume", "daily_volume"):
-                        try:
-                            value = float(product.get(field) or 0)
-                            if value > 0:
-                                return value
-                        except (TypeError, ValueError):
-                            continue
+                    # Rank from Delta's rolling 24h ticker turnover (USD), then
+                    # fall back to volume fields if the ticker is incomplete.
+                    symbol = str(product.get("symbol", "")).strip().upper()
+                    ticker = ticker_by_symbol.get(symbol, {})
+                    for source in (ticker, product):
+                        for field in ("turnover", "turnover_24h", "quote_volume",
+                                      "volume_24h", "volume", "daily_volume"):
+                            try:
+                                value = float(source.get(field) or 0)
+                                if value > 0:
+                                    return value
+                            except (TypeError, ValueError):
+                                continue
                     return 0.0
 
                 ranked = sorted(
