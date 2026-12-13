@@ -138,6 +138,54 @@ class Orchestrator:
             result["entry_flags"].append("entry_metrics_invalid")
             return result
 
+    @staticmethod
+    def _risk_levels(ctx: Dict[str, Any], direction: str) -> Dict[str, Any]:
+        """Build structural SL and 1R/2R targets from completed 5m candles."""
+        history = list(ctx.get("history") or [])
+        # Exclude the signal candle; use only the prior 5-10 completed candles.
+        prior = [bar for bar in history if int(bar.timestamp) < int(ctx["candle"].timestamp)][-10:]
+        if len(prior) < 5:
+            return {"valid": False, "reason": "insufficient_prior_candles_for_structural_stop"}
+        try:
+            entry = float(ctx["candle"].close)
+            atr = float(ctx["indicators"].atr)
+            if not all(math.isfinite(v) and v > 0 for v in (entry, atr)):
+                return {"valid": False, "reason": "invalid_entry_or_atr"}
+            buffer = 0.2 * atr
+            if direction == "LONG":
+                swing = min(float(bar.low) for bar in prior)
+                structural_stop = swing - buffer
+                raw_distance = entry - structural_stop
+                if raw_distance <= 0:
+                    return {"valid": False, "reason": "invalid_long_swing_structure"}
+                risk_distance = max(raw_distance, atr)
+                if risk_distance > 1.5 * atr:
+                    return {"valid": False, "reason": "structural_stop_wider_than_1.5_atr"}
+                stop = entry - risk_distance
+                tp1, tp2 = entry + risk_distance, entry + 2.0 * risk_distance
+            else:
+                swing = max(float(bar.high) for bar in prior)
+                structural_stop = swing + buffer
+                raw_distance = structural_stop - entry
+                if raw_distance <= 0:
+                    return {"valid": False, "reason": "invalid_short_swing_structure"}
+                risk_distance = max(raw_distance, atr)
+                if risk_distance > 1.5 * atr:
+                    return {"valid": False, "reason": "structural_stop_wider_than_1.5_atr"}
+                stop = entry + risk_distance
+                tp1, tp2 = entry - risk_distance, entry - 2.0 * risk_distance
+            return {
+                "valid": True, "entry_price": entry, "risk_sl": stop,
+                "risk_tp1": tp1, "risk_tp2": tp2,
+                "risk_distance": risk_distance, "risk_atr_multiple": risk_distance / atr,
+                "risk_swing_reference": swing, "risk_buffer": buffer,
+                "risk_lookback_candles": len(prior),
+                "risk_state": "open", "risk_processed_through": int(ctx["candle"].timestamp),
+                "risk_realized_r": 0.0, "risk_events": [],
+            }
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            return {"valid": False, "reason": "risk_calculation_failed"}
+
     def aggregate(self, engine_results: List[EngineResult], ctx: Dict[str, Any]) -> AggregatedResult:
         symbol = ctx.get("symbol", "unknown")
         candle_time = int(ctx.get("timestamp", 0) or 0)
@@ -188,6 +236,13 @@ class Orchestrator:
         family_means = [sum(values) / len(values) for values in family_scores.values()]
         combined_score = round(sum(family_means) / len(family_means), 1)
         assessment = self._entry_assessment(ctx, direction)
+        risk = self._risk_levels(ctx, direction)
+        if not risk.get("valid"):
+            reason = risk.get("reason", "risk_levels_unavailable")
+            agg.rejection_reasons.append(f"Risk plan rejected: {reason}")
+            logger.info("Risk plan rejected %s %s: %s", symbol, direction, reason)
+            return agg
+
 
         # Reject either an exceptionally stretched price (>5 ATR from VWAP),
         # or the established combined late-entry pattern (>3 ATR plus >1.5 ATR
@@ -252,6 +307,7 @@ class Orchestrator:
                 "entry_candle_time": int(ctx["candle"].timestamp),
                 "entry_direction": direction,
                 "timeframe": "5m",
+                **{key: value for key, value in risk.items() if key != "valid"},
             },
         )
         agg.signals = [consolidated]
@@ -279,6 +335,9 @@ class Orchestrator:
             f"Setup strength: {aggregated.combined_score:.1f}/10",
             f"Engines: {', '.join(aggregated.engine_attribution)}",
             f"Time (UTC): {when}",
+            f"Entry: {signal.indicators_ctx.get('entry_price', 0):.8g} | SL: {signal.indicators_ctx.get('risk_sl', 0):.8g}",
+            f"TP1 (50%): {signal.indicators_ctx.get('risk_tp1', 0):.8g} | TP2 (remaining 50%): {signal.indicators_ctx.get('risk_tp2', 0):.8g}",
+            "After TP1: move remaining SL to breakeven (fees/slippage excluded from simulated levels).",
             "",
             f"🔗 [Open TradingView Chart]({tv_link})",
             f"\nDetails: {signal.details}",
