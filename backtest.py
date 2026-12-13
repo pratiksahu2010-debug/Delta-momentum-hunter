@@ -1,47 +1,38 @@
-"""
-backtest.py — Backtesting engine with next-open fills, fees/slippage, stop-first handling.
+"""No-lookahead historical replay for Delta Momentum Hunter.
 
-Per main requirements and Bot A doc:
-- Backtests enter at next candle open (live reference entry may be signal close)
-- Include fees and slippage
-- If SL and target hit in one candle, use stop-first unless lower-timeframe evidence proves sequence
-- Validate each engine LONG and SHORT, no-lookahead, event re-arming, ORB integrity, squeeze one-shot behaviour
-- Report trade count, win rate, net expectancy, profit factor, max drawdown, average win/loss, per-symbol and per-engine results, consolidated portfolio results
+Signals are evaluated on completed 5m candles and filled at the next candle open.
+Fees and adverse slippage are charged on every executed side. Ambiguous intrabar
+stop/target ordering is resolved conservatively: stop first.
 """
-
+import asyncio
+import inspect
 import logging
-import numpy as np
-import pandas as pd
-from typing import List, Dict, Any, Optional
+import math
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+
+from data_feed import Candle
+from indicators import IndicatorSuite
+from engines import EngineSuite
+from orchestrator import create_orchestrator
 
 logger = logging.getLogger("bot_a.backtest")
 
 
 @dataclass
 class BacktestConfig:
-    """Configuration for backtesting."""
-    # Fees and slippage
-    fee_rate: float = 0.0004  # 0.04% per side (maker/taker average)
-    slippage_bps: float = 2.0  # 2 basis points slippage per fill
-
-    # Stop/target
-    default_sl_atr_mult: float = 1.5  # max stop distance 1.5 ATR (per Bot A)
-    default_target_r: float = 1.5  # T1 = 1.5R
-    partial_exit_pct: float = 0.4  # 40% partial at T1
-    trailing_ema: int = 9  # EMA9 trailing for remainder
-
-    # Time stop
-    time_stop_candles: int = 8  # 8 completed 5m candles if not progressed
-
-    # Engine config
+    fee_rate: float = 0.0004
+    slippage_bps: float = 2.0
+    time_stop_candles: int = 8
     min_warmup_candles: int = 100
+    max_holding_candles: int = 288
+    engine_names: Optional[List[str]] = None
 
 
 @dataclass
 class Trade:
-    """Represents a completed trade from backtest."""
     symbol: str
     engine_name: str
     direction: str
@@ -49,430 +40,401 @@ class Trade:
     entry_price: float
     exit_time: int
     exit_price: float
-    exit_reason: str  # 'sl', 'target', 'trailing', 'time_stop', 'partial'
+    exit_reason: str
     pnl_pct: float
     pnl_after_fees: float
-    max_favorable_pct: float  # maximum favorable excursion
-    max_adverse_pct: float    # maximum adverse excursion
+    max_favorable_pct: float
+    max_adverse_pct: float
     duration_candles: int
     fees_paid: float
-    indicators_at_entry: Dict[str, Any]  # indicator values at signal time
-    feedback: Optional[str] = None  # from Telegram feedback
+    indicators_at_entry: Dict[str, Any]
+    feedback: Optional[str] = None
 
 
 class BacktestEngine:
-    """Run backtests with proper event-driven logic."""
+    """Replay the production indicator -> engines -> orchestrator path."""
 
-    def __init__(self, config: BacktestConfig, data_feed: Any, engines: Any, indicators: Any):
+    def __init__(self, config: BacktestConfig, data_feed: Any, engines: Any,
+                 indicators: Any, orchestrator: Any = None):
         self.config = config
         self.data_feed = data_feed
         self.engines = engines
         self.indicators = indicators
+        runtime_config = (
+            getattr(engines, "config", None)
+            or getattr(indicators, "config", None)
+        )
+        self.orchestrator = orchestrator
+        if self.orchestrator is None and runtime_config is not None and engines is not None and indicators is not None:
+            self.orchestrator = create_orchestrator(runtime_config, engines, indicators)
 
-    def run(
-        self,
-        symbols: List[str],
-        start_time: int,
-        end_time: int,
-    ) -> Dict[str, Any]:
-        """Run backtest on historical data for given symbols and time range.
+    def _await(self, value):
+        if not inspect.isawaitable(value):
+            return value
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(value)
+        raise RuntimeError("BacktestEngine.run is synchronous; call it outside an active event loop")
 
-        Returns dict with trade list and portfolio metrics.
-        """
+    async def _fetch_pair_async(self, symbol: str, five_start: int, daily_start: int,
+                                end: int):
+        """Fetch both resolutions in one event loop and close the shared HTTP session."""
+        async def maybe_await(value):
+            return await value if inspect.isawaitable(value) else value
+
+        async def fetch_chunked(interval: str, start: int, finish: int):
+            seconds = {"5m": 300, "1d": 86400}[interval]
+            chunk_span = seconds * 1000
+            cursor = (int(start) // seconds) * seconds
+            finish = (int(finish) // seconds) * seconds
+            collected = []
+            while cursor <= finish:
+                chunk_end = min(finish, cursor + chunk_span - seconds)
+                rows = await maybe_await(
+                    self.data_feed.fetch_candle_history(
+                        symbol, interval, cursor, chunk_end
+                    )
+                )
+                collected.extend(rows or [])
+                cursor = chunk_end + seconds
+            return collected
+
+        try:
+            five, daily = await asyncio.gather(
+                fetch_chunked("5m", five_start, end),
+                fetch_chunked("1d", daily_start, end),
+            )
+            return five, daily
+        finally:
+            close = getattr(self.data_feed, "close", None)
+            if close is not None:
+                await maybe_await(close())
+
+    @staticmethod
+    def _normalize_candles(rows, symbol: str, start: int, end: int,
+                           interval: str) -> List[Candle]:
+        seconds = {"5m": 300, "1d": 86400}[interval]
+        deduped = {}
+        for bar in rows or []:
+            if (
+                isinstance(bar, Candle)
+                and int(start) <= int(bar.timestamp)
+                and int(bar.timestamp) + seconds <= int(end)
+                and IndicatorSuite.validate_candle(bar)
+            ):
+                deduped[int(bar.timestamp)] = bar
+        return [deduped[key] for key in sorted(deduped)]
+
+    def _fetch(self, symbol: str, interval: str, start: int, end: int) -> List[Candle]:
+        rows = self._await(self.data_feed.fetch_candle_history(symbol, interval, start, end))
+        rows = list(rows or [])
+        rows.sort(key=lambda item: int(item.timestamp))
+        deduped = {}
+        for bar in rows:
+            if (
+                isinstance(bar, Candle)
+                and int(start) <= int(bar.timestamp) <= int(end)
+                and IndicatorSuite.validate_candle(bar)
+            ):
+                deduped[int(bar.timestamp)] = bar
+        return [deduped[key] for key in sorted(deduped)]
+
+    def run(self, symbols: List[str], start_time: int, end_time: int) -> Dict[str, Any]:
+        if end_time <= start_time:
+            raise ValueError("end_time must be later than start_time")
         all_trades: List[Trade] = []
-
-        for symbol in symbols:
-            logger.info("Backtesting %s...", symbol)
-            trades = self._backtest_symbol(symbol, start_time, end_time)
-            all_trades.extend(trades)
-            logger.info("  -> %d trades for %s", len(trades), symbol)
-
-        # Compute portfolio metrics
-        metrics = self._compute_metrics(all_trades)
-
+        symbol_errors = {}
+        for symbol in dict.fromkeys(symbols):
+            try:
+                logger.info("Backtesting %s", symbol)
+                all_trades.extend(self._backtest_symbol(symbol, start_time, end_time))
+            except Exception as exc:
+                logger.exception("Backtest failed for %s", symbol)
+                symbol_errors[symbol] = str(exc)
+        all_trades.sort(key=lambda trade: (trade.exit_time, trade.symbol, trade.entry_time))
         return {
             "trades": all_trades,
-            "metrics": metrics,
-            "config": self.config.__dict__,
+            "metrics": self._compute_metrics(all_trades),
+            "config": dict(vars(self.config)),
+            "symbol_errors": symbol_errors,
+            "period": {"start_time": start_time, "end_time": end_time},
         }
 
-    def _backtest_symbol(
-        self,
-        symbol: str,
-        start_time: int,
-        end_time: int,
-    ) -> List[Trade]:
-        """Backtest a single symbol."""
-        trades = []
-
-        # Fetch historical candles
-        candles = self.data_feed.fetch_candle_history(symbol, "5m", start_time, end_time)
-        if not candles or len(candles) < self.config.min_warmup_candles:
-            logger.warning("Insufficient candles for %s (%d)", symbol, len(candles) if candles else 0)
+    def _backtest_symbol(self, symbol: str, start_time: int, end_time: int) -> List[Trade]:
+        # Warmup candles are fetched before the requested measurement window.
+        warmup_start = max(0, int(start_time) - self.config.min_warmup_candles * 300)
+        day_start = (int(start_time) // 86400) * 86400
+        daily_start = max(0, day_start - 35 * 86400)
+        five_rows, daily_rows = self._await(
+            self._fetch_pair_async(symbol, warmup_start, daily_start, end_time)
+        )
+        candles = self._normalize_candles(five_rows, symbol, warmup_start, end_time, "5m")
+        daily = self._normalize_candles(daily_rows, symbol, daily_start, end_time, "1d")
+        if len(candles) < self.config.min_warmup_candles + 2:
+            logger.warning("Insufficient 5m history for %s: %d candles", symbol, len(candles))
             return []
+        trades: List[Trade] = []
+        next_available_index = self.config.min_warmup_candles
 
-        # Convert to list for indexing
-        candles_list = list(candles)
-
-        # Walk through candles sequentially (no lookahead)
-        for i in range(self.config.min_warmup_candles, len(candles_list) - 1):
-            candle = candles_list[i]
-            prior_candles = candles_list[:i+1]  # inclusive of current
-
-            # Compute indicators at this point
-            ind = self.indicators.compute_all(symbol, candle)
+        for i in range(self.config.min_warmup_candles, len(candles) - 1):
+            candle = candles[i]
+            if candle.timestamp < start_time or i < next_available_index:
+                continue
+            history = candles[:i + 1]
+            ind = self.indicators.compute_all(symbol, candle, history)
             if self._is_invalid_indicators(ind):
                 continue
-
-            # Evaluate all engines at this candle
+            previous_ind = None
+            if len(history) > self.config.min_warmup_candles:
+                previous_ind = self.indicators.compute_all(symbol, history[-2], history[:-1])
             ctx = {
                 "candle": candle,
+                "history": history,
                 "indicators": ind,
-                "timestamp": candle.timestamp,
+                "previous_indicators": previous_ind,
+                "daily_history": daily,
+                "timestamp": int(candle.timestamp),
                 "symbol": symbol,
             }
             engine_results = self.engines.evaluate_all(symbol, ctx)
-
-            # Aggregate through orchestrator
-            aggregated = self.orchestrator.aggregate(engine_results, ctx)
-
-            if not aggregated.signals:
+            if self.config.engine_names:
+                allowed = set(self.config.engine_names)
+                engine_results = [
+                    result for result in engine_results
+                    if result.engine_name in allowed
+                ]
+            aggregate = self.orchestrator.aggregate(engine_results, ctx)
+            if not aggregate.signals:
                 continue
 
-            # Process each signal
-            for signal in aggregated.signals:
-                # Determine if we should enter (next candle open)
-                if i + 1 >= len(candles_list):
-                    break
-
-                next_candle = candles_list[i + 1]
-                entry_price = next_candle.open
-                entry_time = next_candle.timestamp
-
-                # Run the trade forward
-                trade = self._simulate_trade(
-                    signal, entry_price, entry_time, candles_list[i+1:], prior_candles
-                )
-                if trade:
-                    trades.append(trade)
-
+            signal = aggregate.signals[0]
+            entry_candle = candles[i + 1]
+            trade = self._simulate_trade(
+                signal, entry_candle.open, entry_candle.timestamp,
+                candles[i + 1:min(len(candles), i + 1 + self.config.max_holding_candles)],
+                history,
+            )
+            if trade is not None:
+                trades.append(trade)
+                # Do not open overlapping positions on the same symbol.
+                while next_available_index < len(candles) and candles[next_available_index].timestamp <= trade.exit_time:
+                    next_available_index += 1
         return trades
 
-    def _is_invalid_indicators(self, ind) -> bool:
-        """Check if indicators have NaN values."""
-        import math
-        for attr in ['atr', 'roc_5', 'ema_9', 'ema_21', 'bb_upper', 'bb_lower', 'vwap']:
-            val = getattr(ind, attr, None)
-            if val is None or (isinstance(val, float) and math.isnan(val)):
-                return True
-        return False
+    @staticmethod
+    def _is_invalid_indicators(ind) -> bool:
+        required = ("atr", "roc_5", "roc_10", "ema_9", "ema_21",
+                    "bb_upper", "bb_lower", "vwap", "rel_volume")
+        try:
+            return any(not math.isfinite(float(getattr(ind, key))) for key in required)
+        except (TypeError, ValueError, AttributeError):
+            return True
 
-    def _simulate_trade(
-        self,
-        signal: Any,
-        entry_price: float,
-        entry_time: int,
-        future_candles: List[Any],
-        prior_candles: List[Any],
-    ) -> Optional[Trade]:
-        """Simulate a trade forward from entry."""
+    def _simulate_trade(self, signal: Any, entry_price: float, entry_time: int,
+                        future_candles: List[Candle], prior_candles: List[Candle]) -> Optional[Trade]:
+        """Simulate weighted partial exits using the orchestrator's structural risk plan."""
+        ctx = dict(getattr(signal, "indicators_ctx", {}) or {})
         direction = signal.direction
-        atr = signal.indicators.atr if hasattr(signal, 'indicators') else None
+        if direction not in ("LONG", "SHORT") or not future_candles or entry_price <= 0:
+            return None
+        atr = float(ctx.get("entry_atr") or 0.0)
+        signal_entry = float(ctx.get("entry_price") or 0.0)
+        stop = float(ctx.get("risk_sl") or 0.0)
+        target1 = float(ctx.get("risk_tp1") or 0.0)
+        target2 = float(ctx.get("risk_tp2") or 0.0)
+        if not all(math.isfinite(v) and v > 0 for v in (atr, signal_entry, stop, target1, target2)):
+            return None
 
-        # Get ATR from indicators if available
-        if atr is None or np.isnan(atr):
-            # Estimate from recent candles
-            atr = self._estimate_atr(prior_candles[-20:])
+        # Preserve the signal's risk distances but anchor all levels to the actual
+        # next-open fill, preventing a gap from silently changing planned R.
+        shift = entry_price - signal_entry
+        stop += shift
+        target1 += shift
+        target2 += shift
+        if direction == "LONG" and not (stop < entry_price < target1 < target2):
+            return None
+        if direction == "SHORT" and not (target2 < target1 < entry_price < stop):
+            return None
 
-        # Stop loss: structural ATR stop around breakout/trigger structure
-        # Default maximum stop distance 1.5 ATR
-        sl_distance = atr * self.config.default_sl_atr_mult
-        if direction == "LONG":
-            sl_price = entry_price - sl_distance
-        else:
-            sl_price = entry_price + sl_distance
-
-        # Target: T1 = 1.5R
-        target_distance = sl_distance * self.config.default_target_r
-        if direction == "LONG":
-            target_price = entry_price + target_distance
-        else:
-            target_price = entry_price - target_distance
-
-        # Partial exit at T1
-        partial_pct = self.config.partial_exit_pct
-
-        # Track MFE/MAE
+        slip = self.config.slippage_bps / 10000.0
+        entry_fill = entry_price * (1 + slip if direction == "LONG" else 1 - slip)
+        remaining = 1.0
+        realized_gross = 0.0
+        exit_notional_weight = 0.0
+        fees_fraction = self.config.fee_rate
+        partial_done = False
+        active_stop = stop
         max_favorable = 0.0
         max_adverse = 0.0
+        exit_price = entry_price
+        exit_time = entry_time
+        exit_reason = "backtest_end"
+        exited = False
 
-        remaining_position = 1.0
-        partial_exit_done = False
-        trailing_sl = sl_price
-
-        for j, candle in enumerate(future_candles):
-            # Update MFE/MAE
+        for j, bar in enumerate(future_candles):
             if direction == "LONG":
-                favorable = (candle.high - entry_price) / entry_price
-                adverse = (entry_price - candle.low) / entry_price
+                favorable = (bar.high - entry_price) / entry_price
+                adverse = (entry_price - bar.low) / entry_price
+                stop_hit = bar.low <= active_stop
+                target1_hit = not partial_done and bar.high >= target1
+                target2_hit = partial_done and bar.high >= target2
             else:
-                favorable = (entry_price - candle.low) / entry_price
-                adverse = (candle.high - entry_price) / entry_price
+                favorable = (entry_price - bar.low) / entry_price
+                adverse = (bar.high - entry_price) / entry_price
+                stop_hit = bar.high >= active_stop
+                target1_hit = not partial_done and bar.low <= target1
+                target2_hit = partial_done and bar.low <= target2
 
             max_favorable = max(max_favorable, favorable)
             max_adverse = max(max_adverse, adverse)
 
-            # Check stop loss hit (using candle low/high, stop-first if both hit)
-            sl_hit = False
-            target_hit = False
-
-            if direction == "LONG":
-                if candle.low <= trailing_sl:
-                    sl_hit = True
-                if candle.high >= target_price and not partial_exit_done:
-                    target_hit = True
-                if candle.high >= target_price and partial_exit_done:
-                    # Full target for remainder
-                    target_hit = True
-            else:
-                if candle.high >= trailing_sl:
-                    sl_hit = True
-                if candle.low <= target_price and not partial_exit_done:
-                    target_hit = True
-                if candle.low <= target_price and partial_exit_done:
-                    target_hit = True
-
-            # Stop-first rule: if both SL and target hit in same candle, use stop-first
-            if sl_hit and target_hit:
-                # Per Bot A doc: "If SL and target hit in one candle, use stop-first
-                # unless lower-timeframe evidence proves sequence."
-                # We don't have lower-TF evidence, so stop-first.
-                exit_price = trailing_sl
-                exit_reason = "sl_stop_first"
-                exit_time = candle.timestamp
+            # Conservative intrabar ordering: stop before any target.
+            if stop_hit:
+                raw_exit = min(bar.open, active_stop) if direction == "LONG" else max(bar.open, active_stop)
+                exit_fraction = remaining
+                fill = raw_exit * (1 - slip if direction == "LONG" else 1 + slip)
+                leg_pnl = ((fill - entry_fill) / entry_fill if direction == "LONG"
+                           else (entry_fill - fill) / entry_fill)
+                realized_gross += exit_fraction * leg_pnl
+                exit_notional_weight += exit_fraction * (fill / entry_fill)
+                fees_fraction += self.config.fee_rate * exit_fraction * (fill / entry_fill)
+                remaining = 0.0
+                exit_price, exit_time = fill, bar.timestamp
+                exit_reason = "sl_stop_first" if target1_hit or target2_hit else ("sl_after_tp1" if partial_done else "sl")
+                exited = True
                 break
 
-            # Partial target hit
-            if target_hit and not partial_exit_done:
-                # Close partial position at target
-                partial_exit_price = target_price
-                # Update trailing stop for remainder: EMA9/Chandelier-style
-                if direction == "LONG":
-                    # Trail below recent low or EMA9
-                    trailing_sl = max(trailing_sl, candle.low * 0.995)  # simple trail
-                else:
-                    trailing_sl = min(trailing_sl, candle.high * 1.005)
-
-                remaining_position = 1.0 - partial_pct
-                partial_exit_done = True
+            if target1_hit:
+                fraction = min(0.40, remaining)
+                fill = target1 * (1 - slip if direction == "LONG" else 1 + slip)
+                leg_pnl = ((fill - entry_fill) / entry_fill if direction == "LONG"
+                           else (entry_fill - fill) / entry_fill)
+                realized_gross += fraction * leg_pnl
+                exit_notional_weight += fraction * (fill / entry_fill)
+                fees_fraction += self.config.fee_rate * fraction * (fill / entry_fill)
+                remaining -= fraction
+                partial_done = True
+                # Alert policy moves the remaining stop to breakeven after TP1.
+                active_stop = entry_price
+                exit_price, exit_time, exit_reason = fill, bar.timestamp, "partial_tp1"
+                # Do not assume the intrabar path reached TP2 after TP1.
                 continue
 
-            # Full stop hit (or full target for remainder)
-            if sl_hit or (target_hit and partial_exit_done):
-                if sl_hit:
-                    exit_price = trailing_sl
-                    exit_reason = "sl"
-                else:
-                    exit_price = target_price
-                    exit_reason = "target_full"
-
-                exit_time = candle.timestamp
+            if target2_hit:
+                fill = target2 * (1 - slip if direction == "LONG" else 1 + slip)
+                leg_pnl = ((fill - entry_fill) / entry_fill if direction == "LONG"
+                           else (entry_fill - fill) / entry_fill)
+                realized_gross += remaining * leg_pnl
+                exit_notional_weight += remaining * (fill / entry_fill)
+                fees_fraction += self.config.fee_rate * remaining * (fill / entry_fill)
+                remaining = 0.0
+                exit_price, exit_time, exit_reason = fill, bar.timestamp, "tp2"
+                exited = True
                 break
 
-            # Time stop: if trade hasn't progressed adequately after N candles
-            if j >= self.config.time_stop_candles:
-                # Check if price moved favorably by at least 0.5R
-                min_progress = sl_distance * 0.5
-                if direction == "LONG":
-                    current_progress = candle.close - entry_price
-                else:
-                    current_progress = entry_price - candle.close
-
-                if current_progress < min_progress:
-                    # Exit at current close
-                    exit_price = candle.close
-                    exit_reason = "time_stop"
-                    exit_time = candle.timestamp
+            if j + 1 >= self.config.time_stop_candles and not partial_done:
+                progress = (bar.close - entry_price if direction == "LONG"
+                            else entry_price - bar.close)
+                if progress < 0.5 * abs(entry_price - stop):
+                    fill = bar.close * (1 - slip if direction == "LONG" else 1 + slip)
+                    leg_pnl = ((fill - entry_fill) / entry_fill if direction == "LONG"
+                               else (entry_fill - fill) / entry_fill)
+                    realized_gross += remaining * leg_pnl
+                    exit_notional_weight += remaining * (fill / entry_fill)
+                    fees_fraction += self.config.fee_rate * remaining * (fill / entry_fill)
+                    remaining = 0.0
+                    exit_price, exit_time, exit_reason = fill, bar.timestamp, "time_stop"
+                    exited = True
                     break
 
-        else:
-            # Loop completed without exit — exit at last candle close
-            if future_candles:
-                exit_price = future_candles[-1].close
-                exit_time = future_candles[-1].timestamp
-                exit_reason = "backtest_end"
-            else:
-                return None
+        if remaining > 0:
+            bar = future_candles[-1]
+            fill = bar.close * (1 - slip if direction == "LONG" else 1 + slip)
+            leg_pnl = ((fill - entry_fill) / entry_fill if direction == "LONG"
+                       else (entry_fill - fill) / entry_fill)
+            realized_gross += remaining * leg_pnl
+            exit_notional_weight += remaining * (fill / entry_fill)
+            fees_fraction += self.config.fee_rate * remaining * (fill / entry_fill)
+            exit_price, exit_time = fill, bar.timestamp
+            exit_reason = "backtest_end" if not partial_done else "backtest_end_after_tp1"
 
-        # Calculate P&L
-        if direction == "LONG":
-            gross_pnl_pct = (exit_price - entry_price) / entry_price
-        else:
-            gross_pnl_pct = (entry_price - exit_price) / entry_price
-
-        # Fees: entry + exit (or partial exits)
-        num_fills = 1 + (1 if partial_exit_done else 0)
-        fees_pct = self.config.fee_rate * num_fills
-        slippage_pct = self.config.slippage_bps / 10000 * num_fills
-        total_cost_pct = fees_pct + slippage_pct
-
-        net_pnl_pct = gross_pnl_pct - total_cost_pct
-
-        # Store indicator values at signal time
-        indicators_at_entry = {
-            "atr": signal.indicators.atr,
-            "roc_5": signal.indicators.roc_5,
-            "roc_10": signal.indicators.roc_10,
-            "ema_9": signal.indicators.ema_9,
-            "ema_21": signal.indicators.ema_21,
-            "bb_upper": signal.indicators.bb_upper,
-            "bb_middle": signal.indicators.bb_middle,
-            "bb_lower": signal.indicators.bb_lower,
-            "bb_width": signal.indicators.bb_width,
-            "bb_percent": signal.indicators.bb_percent,
-            "vwap": signal.indicators.vwap,
-            "candle_body": signal.indicators.candle_body,
-            "candle_range": signal.indicators.candle_range,
-            "close_location": signal.indicators.close_location,
-            "rel_volume": signal.indicators.rel_volume,
-            "typical_price": signal.indicators.typical_price,
-            "atr_pct": signal.indicators.atr_pct,
-        }
-
-        trade = Trade(
+        # Adverse slippage is already reflected in entry_fill and every exit fill.
+        net_pnl = realized_gross - fees_fraction
+        return Trade(
             symbol=signal.symbol,
             engine_name=signal.engine_name,
             direction=direction,
-            entry_time=entry_time,
-            entry_price=entry_price,
-            exit_time=exit_time,
-            exit_price=exit_price,
+            entry_time=int(entry_time),
+            entry_price=float(entry_fill),
+            exit_time=int(exit_time),
+            exit_price=float(exit_price),
             exit_reason=exit_reason,
-            pnl_pct=gross_pnl_pct,
-            pnl_after_fees=net_pnl_pct,
-            max_favorable_pct=max_favorable,
-            max_adverse_pct=max_adverse,
-            duration_candles=j + 1 if 'j' in locals() else 0,
-            fees_paid=total_cost_pct,
-            indicators_at_entry=indicators_at_entry,
+            pnl_pct=float(realized_gross),
+            pnl_after_fees=float(net_pnl),
+            max_favorable_pct=float(max_favorable),
+            max_adverse_pct=float(max_adverse),
+            duration_candles=max(1, sum(1 for bar in future_candles if bar.timestamp <= exit_time)),
+            fees_paid=float(fees_fraction),
+            indicators_at_entry={
+                key: value for key, value in ctx.items()
+                if key.startswith("entry_") or key.startswith("risk_")
+            },
         )
 
-        return trade
-
-    def _estimate_atr(self, candles: List[Any]) -> float:
-        """Estimate ATR from a list of candles."""
-        if not candles or len(candles) < 2:
-            return 0.0
-
-        trs = []
-        prev_close = candles[0].close
-        for c in candles:
-            tr = max(
-                c.high - c.low,
-                abs(c.high - prev_close),
-                abs(c.low - prev_close),
-            )
-            trs.append(tr)
-            prev_close = c.close
-
-        return float(np.mean(trs))
-
     def _compute_metrics(self, trades: List[Trade]) -> Dict[str, Any]:
-        """Compute portfolio metrics from trade list."""
         if not trades:
-            return {}
+            return {"total_trades": 0, "win_count": 0, "loss_count": 0,
+                    "win_rate": 0.0, "profit_factor": 0.0,
+                    "net_expectancy_pct": 0.0, "max_drawdown_pct": 0.0,
+                    "engine_metrics": {}, "symbol_metrics": {}, "direction_metrics": {}}
 
-        total_trades = len(trades)
-        winning = [t for t in trades if t.pnl_after_fees > 0]
-        losing = [t for t in trades if t.pnl_after_fees <= 0]
+        def summarize(items):
+            wins = [t for t in items if t.pnl_after_fees > 0]
+            losses = [t for t in items if t.pnl_after_fees <= 0]
+            gross_profit = sum(t.pnl_after_fees for t in wins)
+            gross_loss = abs(sum(t.pnl_after_fees for t in losses))
+            return {
+                "trades": len(items),
+                "wins": len(wins),
+                "losses": len(losses),
+                "win_rate": len(wins) / len(items),
+                "net_pnl_pct_sum": sum(t.pnl_after_fees for t in items),
+                "net_expectancy_pct": sum(t.pnl_after_fees for t in items) / len(items),
+                "avg_win_pct": float(np.mean([t.pnl_after_fees for t in wins])) if wins else 0.0,
+                "avg_loss_pct": float(np.mean([t.pnl_after_fees for t in losses])) if losses else 0.0,
+                "profit_factor": gross_profit / gross_loss if gross_loss else (None if gross_profit else 0.0),
+            }
 
-        win_count = len(winning)
-        loss_count = len(losing)
-        win_rate = win_count / total_trades if total_trades > 0 else 0
-
-        avg_win = np.mean([t.pnl_after_fees for t in winning]) if winning else 0
-        avg_loss = np.mean([t.pnl_after_fees for t in losing]) if losing else 0
-
-        gross_profit = sum(t.pnl_after_fees for t in winning)
-        gross_loss = abs(sum(t.pnl_after_fees for t in losing))
-        profit_factor = gross_profit / gross_loss if gross_loss > 0 else float('inf')
-
-        net_expectancy = sum(t.pnl_after_fees for t in trades) / total_trades
-
-        # Max drawdown
-        equity_curve = []
-        equity = 0.0
-        peak = 0.0
-        max_dd = 0.0
-        for t in trades:
-            equity += t.pnl_after_fees
-            equity_curve.append(equity)
+        ordered = sorted(trades, key=lambda t: (t.exit_time, t.symbol, t.entry_time))
+        equity, peak, max_dd = 1.0, 1.0, 0.0
+        for trade in ordered:
+            equity *= max(0.0, 1.0 + trade.pnl_after_fees)
             peak = max(peak, equity)
-            dd = peak - equity
-            max_dd = max(max_dd, dd)
+            if peak > 0:
+                max_dd = max(max_dd, (peak - equity) / peak)
 
-        max_drawdown_pct = max_dd
-
-        # Per-engine metrics
-        engine_metrics = {}
-        for t in trades:
-            e = t.engine_name
-            if e not in engine_metrics:
-                engine_metrics[e] = {"trades": [], "wins": 0, "losses": 0}
-            engine_metrics[e]["trades"].append(t)
-            if t.pnl_after_fees > 0:
-                engine_metrics[e]["wins"] += 1
-            else:
-                engine_metrics[e]["losses"] += 1
-
-        for e, m in engine_metrics.items():
-            m["count"] = len(m["trades"])
-            m["win_rate"] = m["wins"] / m["count"] if m["count"] > 0 else 0
-            m["net_pnl"] = sum(t.pnl_after_fees for t in m["trades"])
-            m["avg_win"] = np.mean([t.pnl_after_fees for t in m["trades"] if t.pnl_after_fees > 0]) if m["wins"] > 0 else 0
-            m["avg_loss"] = np.mean([t.pnl_after_fees for t in m["trades"] if t.pnl_after_fees <= 0]) if m["losses"] > 0 else 0
-
-        # Per-symbol metrics
-        symbol_metrics = {}
-        for t in trades:
-            s = t.symbol
-            if s not in symbol_metrics:
-                symbol_metrics[s] = {"trades": [], "wins": 0, "losses": 0}
-            symbol_metrics[s]["trades"].append(t)
-            if t.pnl_after_fees > 0:
-                symbol_metrics[s]["wins"] += 1
-            else:
-                symbol_metrics[s]["losses"] += 1
-
-        for s, m in symbol_metrics.items():
-            m["count"] = len(m["trades"])
-            m["win_rate"] = m["wins"] / m["count"] if m["count"] > 0 else 0
-            m["net_pnl"] = sum(t.pnl_after_fees for t in m["trades"])
-
-        return {
-            "total_trades": total_trades,
-            "win_count": win_count,
-            "loss_count": loss_count,
-            "win_rate": win_rate,
-            "avg_win_pct": avg_win,
-            "avg_loss_pct": avg_loss,
-            "profit_factor": profit_factor,
-            "net_expectancy_pct": net_expectancy,
-            "max_drawdown_pct": max_drawdown_pct,
-            "engine_metrics": {
-                e: {k: v for k, v in m.items() if k != "trades"}
-                for e, m in engine_metrics.items()
-            },
-            "symbol_metrics": {
-                s: {k: v for k, v in m.items() if k != "trades"}
-                for s, m in symbol_metrics.items()
-            },
-        }
+        by_engine, by_symbol, by_direction = {}, {}, {}
+        for trade in trades:
+            by_engine.setdefault(trade.engine_name, []).append(trade)
+            by_symbol.setdefault(trade.symbol, []).append(trade)
+            by_direction.setdefault(trade.direction, []).append(trade)
+        summary = summarize(trades)
+        summary.update({
+            "total_trades": summary["trades"],
+            "win_count": summary["wins"],
+            "loss_count": summary["losses"],
+            "avg_win_pct": summary["avg_win_pct"],
+            "avg_loss_pct": summary["avg_loss_pct"],
+            "max_drawdown_pct": max_dd,
+            "engine_metrics": {key: summarize(value) for key, value in by_engine.items()},
+            "symbol_metrics": {key: summarize(value) for key, value in by_symbol.items()},
+            "direction_metrics": {key: summarize(value) for key, value in by_direction.items()},
+        })
+        return summary
 
 
-# --- Factory ---
-
-def create_backtest_engine(config: Any, data_feed: Any, engines: Any, indicators: Any, orchestrator: Any):
-    """Create backtest engine with all dependencies."""
-    bc = BacktestConfig()
-    return BacktestEngine(bc, data_feed, engines, indicators)
+def create_backtest_engine(config: Any, data_feed: Any, engines: Any,
+                           indicators: Any, orchestrator: Any = None):
+    """Factory retained for compatibility with existing callers."""
+    return BacktestEngine(BacktestConfig(), data_feed, engines, indicators, orchestrator)

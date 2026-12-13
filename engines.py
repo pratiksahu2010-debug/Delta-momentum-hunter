@@ -47,7 +47,7 @@ class EngineResult:
         self.candle_time = candle_time
         self.threshold = threshold
         self.score = score
-        self.conditions_met = conditions_met
+        self.conditions_met = bool(conditions_met)
         self.details = details
         self.timestamp = timestamp
         self.indicators_ctx = dict(indicators_ctx or {})
@@ -116,9 +116,11 @@ class EngineSuite:
                 elif name in ("EngineA4", "EngineA6"):
                     result = engine.evaluate(candle, history)
                 elif name == "EngineA7":
-                    result = engine.evaluate(candle, history, indicators_result)
+                    result = engine.evaluate(
+                        candle, history, indicators_result, ctx.get("daily_history")
+                    )
                 elif name == "EngineA5":
-                    result = engine.evaluate(candle, indicators_result, previous)
+                    result = engine.evaluate(candle, indicators_result, previous, history)
                 else:
                     result = engine.evaluate(candle, indicators_result)
                 if result is not None:

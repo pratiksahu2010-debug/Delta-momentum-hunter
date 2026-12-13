@@ -109,3 +109,42 @@ All engines are tested LONG and SHORT including symmetry and edge cases. Tests c
 Walk-forward validation or out-of-sample replay. Report per-engine and consolidated portfolio results after deduplication. Use paper-alert/shadow mode before considering execution integration.
 
 **No strategy can guarantee that profitable trades will never be missed or that false signals will be eliminated**; thresholds are starting defaults requiring validation.
+
+## Historical Backtesting (P0/P1 validation)
+
+Run the repaired no-lookahead replay against public Delta Exchange candle history:
+
+```bash
+python run_backtest.py --days 30 --symbols BTCUSD,ETHUSD,SOLUSD --group momentum
+python run_backtest.py --days 30 --symbols BTCUSD,ETHUSD,SOLUSD --group breakout
+```
+
+The two group runs use the proposed split:
+- Momentum: A1 + A2 + A5 + A8
+- Breakout & Structure: A3 + A4 + A6 + A7
+
+For a single-engine diagnostic, use `--engines A1` (or another A1–A8 name).
+Use the full configured symbol universe only when the API budget and runtime allow it:
+
+```bash
+python run_backtest.py --days 30 --all-configured
+```
+
+The runner writes `backtest-results/summary.json` and `backtest-results/trades.csv`.
+It evaluates completed 5-minute candles, enters at the next candle open, uses
+completed daily candles for the A8 baseline, applies configured fees and adverse
+slippage, and uses stop-first ordering when intrabar sequence is unknown.
+
+Review sample size, net expectancy, profit factor, maximum drawdown, direction
+split, symbol split and engine-attribution groups. Treat results as exploratory
+until walk-forward and out-of-sample periods have been checked. The replay does
+not place orders and does not prove future profitability.
+
+
+### Run group comparison in GitHub Actions
+
+A manual workflow is available at **Actions → Historical engine-group backtest → Run workflow**.
+Select branch `fix/engine-p0-p1`, choose the same lookback and symbols, then run once
+for `momentum` and once for `breakout`. Download each run's `delta-backtest-...`
+artifact and compare the reports on the same dates and symbols. The workflow is
+manual and does not run on every push.

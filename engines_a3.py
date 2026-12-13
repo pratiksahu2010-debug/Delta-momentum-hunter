@@ -103,6 +103,7 @@ class EngineA3:
                 logger.debug("A3: No prior-calendar-week candles found")
                 return None
             if daily_candles is not None:
+                expected_bars = 7
                 covered_days = {
                     datetime.fromtimestamp(c.timestamp, tz=timezone.utc).date()
                     for c in relevant_candles
@@ -137,92 +138,65 @@ class EngineA3:
 
     def evaluate(self, candle: Candle, all_candles: List[Candle],
                  daily_candles: Optional[List[Candle]] = None) -> Optional[EngineResult]:
-        """Evaluate A3 PDH/PDL/PWH/PWL Breakout using dedicated daily history."""
+        """Emit only on a fresh close crossing of a prior-day/week level."""
         try:
-            levels = None
+            levels = {}
             if self.use_pdh or self.use_pdl:
-                levels = self._get_prior_day_levels(candle, all_candles, daily_candles)
+                levels.update(self._get_prior_day_levels(candle, all_candles, daily_candles) or {})
             if self.use_pwh or self.use_pwl:
-                weekly_levels = self._get_prior_week_levels(candle, all_candles, daily_candles)
-                if weekly_levels:
-                    levels = {**(levels or {}), **weekly_levels}
-
-            if levels is None:
-                logger.debug("A3: Could not compute level values")
+                levels.update(self._get_prior_week_levels(candle, all_candles, daily_candles) or {})
+            if not levels:
                 return None
 
-            pdh = levels.get("pdh")
-            pdl = levels.get("pdl")
-            pwh = levels.get("pwh")
-            pwl = levels.get("pwl")
-
-            long_triggered = False
-            breakout_level = None
-            breakout_type = None
-
-            if self.use_pdh and pdh is not None:
-                if candle.close > pdh:
-                    long_triggered = True
-                    breakout_level = pdh
-                    breakout_type = "pdh"
-
-            if self.use_pwh and pwh is not None and not long_triggered:
-                if candle.close > pwh:
-                    long_triggered = True
-                    breakout_level = pwh
-                    breakout_type = "pwh"
-
-            short_triggered = False
-            breakdown_level = None
-            breakdown_type = None
-
-            if self.use_pdl and pdl is not None:
-                if candle.close < pdl:
-                    short_triggered = True
-                    breakdown_level = pdl
-                    breakdown_type = "pdl"
-
-            if self.use_pwl and pwl is not None and not short_triggered:
-                if candle.close < pwl:
-                    short_triggered = True
-                    breakdown_level = pwl
-                    breakdown_type = "pwl"
-
-            if long_triggered:
-                self.last_breakout_times.setdefault(candle.symbol, {})[breakout_type] = candle.timestamp
-
-            if short_triggered:
-                self.last_breakout_times.setdefault(candle.symbol, {})[breakdown_type] = candle.timestamp
-
-            if not long_triggered and not short_triggered:
-                return None
-
-            direction = "LONG" if long_triggered else "SHORT"
-
-            quality_factor = 8.0 if self.breakout_quality == "clean" else 6.0
-            score = min(quality_factor, 10.0)
-
-            details = (
-                f"A3 Breakout: {'LONG' if long_triggered else 'SHORT'}, "
-                f"level={breakout_level}, type={breakout_type or breakdown_type}, "
-                f"dir={direction}, quality={self.breakout_quality}"
+            previous = next(
+                (bar for bar in reversed(all_candles)
+                 if int(bar.timestamp) < int(candle.timestamp)),
+                None,
             )
+            if previous is None:
+                return None
 
+            candidates = []
+            if self.use_pdh and levels.get("pdh") is not None:
+                candidates.append(("LONG", "pdh", float(levels["pdh"])))
+            if self.use_pwh and levels.get("pwh") is not None:
+                candidates.append(("LONG", "pwh", float(levels["pwh"])))
+            if self.use_pdl and levels.get("pdl") is not None:
+                candidates.append(("SHORT", "pdl", float(levels["pdl"])))
+            if self.use_pwl and levels.get("pwl") is not None:
+                candidates.append(("SHORT", "pwl", float(levels["pwl"])))
+
+            crossed = []
+            for direction, level_name, level in candidates:
+                if direction == "LONG" and previous.close <= level < candle.close:
+                    crossed.append((direction, level_name, level))
+                elif direction == "SHORT" and previous.close >= level > candle.close:
+                    crossed.append((direction, level_name, level))
+            if not crossed:
+                return None
+            crossed_directions = {item[0] for item in crossed}
+            if len(crossed_directions) > 1:
+                logger.warning(
+                    "A3: Conflicting level crossings for %s at %s; suppressing",
+                    candle.symbol, candle.timestamp,
+                )
+                return None
+
+            # If multiple levels cross on one candle, report the most significant
+            # crossed level (the outermost level in the direction of travel).
+            direction = crossed[0][0]
+            same_direction = [item for item in crossed if item[0] == direction]
+            selected = max(same_direction, key=lambda item: item[2]) if direction == "LONG" else min(same_direction, key=lambda item: item[2])
+            _, level_name, level = selected
+            score = 8.0 if self.breakout_quality == "clean" else 6.0
             timestamp = int(candle.timestamp)
-            threshold = self._get_threshold(direction)
-
             return EngineResult(
-                engine_name="A3",
-                symbol=candle.symbol,
-                direction=direction,
-                candle_time=timestamp,
-                threshold=threshold,
-                score=score,
-                conditions_met=(long_triggered or short_triggered),
-                details=details,
+                engine_name="A3", symbol=candle.symbol, direction=direction,
+                candle_time=timestamp, threshold=self._get_threshold(direction),
+                score=score, conditions_met=True,
+                details=f"A3 fresh {level_name.upper()} cross: level={level:.8g}, previous_close={previous.close:.8g}, close={candle.close:.8g}",
                 timestamp=timestamp,
             )
-
         except Exception as e:
             logger.error("A3 evaluation error: %s", e, exc_info=True)
             return None

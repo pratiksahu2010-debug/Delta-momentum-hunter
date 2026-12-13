@@ -49,9 +49,16 @@ class EngineA2:
             # Condition 1: Relative volume expansion
             vol_expansion = rel_volume > self.rel_vol
 
-            # Condition 2: Price displacement — significant body relative to range
-            body_pct = abs(candle_body) / candle_range if candle_range > 0 else 0
-            strong_displacement = body_pct > (self.min_body_pct / 100.0)
+            # min_body_pct is a percentage of traded price (not a percentage
+            # of the candle's own range). Also require a decisive candle body.
+            body_pct = (abs(candle_body) / candle.close) * 100.0 if candle.close > 0 else 0.0
+            body_fraction = abs(candle_body) / candle_range if candle_range > 0 else 0.0
+            strong_displacement = (
+                body_pct >= self.min_body_pct
+                and body_fraction >= 0.50
+                and np.isfinite(body_pct)
+                and np.isfinite(body_fraction)
+            )
 
             # Condition 3: Validate completed candle (no malformed/illiquid prints)
             if candle_range > 0 and abs(candle_body) / candle_range < 0.1:
@@ -66,7 +73,12 @@ class EngineA2:
                 return None
 
             # Condition 5: Reject malformed OHLCV
-            if candle.open > candle.high or candle.open < candle.low:
+            if (
+                not all(np.isfinite(float(v)) for v in (candle.open, candle.high, candle.low, candle.close, candle.volume))
+                or candle.open > candle.high or candle.open < candle.low
+                or candle.close > candle.high or candle.close < candle.low
+                or candle.volume < 0 or candle.close <= 0
+            ):
                 return None
 
             # Determine direction based on body sign
@@ -86,7 +98,7 @@ class EngineA2:
 
             details = (
                 f"A2 Volume Expansion: vol_exp={vol_expansion}, body_pct={body_pct:.2f}, "
-                f"dir={direction}, rel_vol={rel_volume:.2f}"
+                f"dir={direction}, rel_vol={rel_volume:.2f}, body_price_pct={body_pct:.3f}, body_range_pct={body_fraction:.2f}"
             )
 
             timestamp = int(candle.timestamp)
