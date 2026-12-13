@@ -136,7 +136,7 @@ def run_cycle():
             and now - _UNIVERSE_CACHE["refreshed_at"] < _UNIVERSE_REFRESH_SECONDS
         )
         if cache_fresh:
-            candidate_target = min(config.MAX_SYMBOLS * 2, 200)
+            candidate_target = len(_UNIVERSE_CACHE["core"]) + len(_UNIVERSE_CACHE["dynamic"])
             symbols = (_UNIVERSE_CACHE["core"] + _UNIVERSE_CACHE["dynamic"])[:candidate_target]
             logger.info(
                 "Using cached activity-ranked candidate pool: core=%d reserve=%d candidates=%d target_active=%d",
@@ -212,7 +212,9 @@ def run_cycle():
 
                 # Keep an activity-ranked reserve pool so inactive/flat markets
                 # can be replaced by the next live candidates after candle checks.
-                candidate_target = min(config.MAX_SYMBOLS * 2, 200)
+                # Keep the complete live catalogue as a reserve. The actual
+                # 100-symbol scan is selected after checking each latest 5m candle.
+                candidate_target = len(ranked_symbols)
                 dynamic_capacity = max(0, candidate_target - len(core))
                 remaining = ranked_symbols[len(core):]
                 dynamic = remaining[:dynamic_capacity] if dynamic_capacity else []
@@ -223,7 +225,7 @@ def run_cycle():
                     "dynamic": dynamic,
                     "catalog_count": len(live_by_symbol),
                 })
-                symbols = (core + dynamic)[:min(config.MAX_SYMBOLS * 2, 200)]
+                symbols = (core + dynamic)[:candidate_target]
                 ticker_coverage = sum(
                     1 for product in live_products
                     if activity_score(product) > 0
@@ -241,7 +243,7 @@ def run_cycle():
                     ",".join(unavailable) or "none",
                 )
             elif _UNIVERSE_CACHE["core"]:
-                symbols = (_UNIVERSE_CACHE["core"] + _UNIVERSE_CACHE["dynamic"])[:min(config.MAX_SYMBOLS * 2, 200)]
+                symbols = (_UNIVERSE_CACHE["core"] + _UNIVERSE_CACHE["dynamic"])
                 logger.warning("Delta discovery failed; retaining last known hybrid universe (%d symbols)", len(symbols))
             else:
                 logger.warning(
