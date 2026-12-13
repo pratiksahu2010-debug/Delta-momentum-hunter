@@ -84,7 +84,15 @@ class EngineA4:
                 bar for bar in ordered
                 if datetime.fromtimestamp(bar.timestamp, tz=timezone.utc).date() == target_day
             ]
-            if len(day_bars) < max(2, self.vwap_lookback):
+            day_start_ts = int(datetime(
+                target_day.year, target_day.month, target_day.day,
+                tzinfo=timezone.utc,
+            ).timestamp())
+            if (
+                len(day_bars) < max(2, self.vwap_lookback)
+                or day_bars[0].timestamp > day_start_ts + 300
+            ):
+                logger.debug("A4: Full UTC-day VWAP history unavailable")
                 return None
             previous = day_bars[-2]
             previous_vwap = self._compute_vwap(day_bars[:-1], previous)
