@@ -668,6 +668,23 @@ class StateStore:
                     )
                     summary_row = cursor.fetchone()
                     cursor.execute(
+                        """SELECT
+                             COUNT(*) FILTER (WHERE indicators ? 'outcome_3c') AS completed_3c,
+                             COUNT(*) FILTER (WHERE indicators ? 'outcome_6c') AS completed_6c,
+                             COUNT(*) FILTER (
+                               WHERE (indicators->'outcome_3c'->>'return_pct')::numeric > 0
+                             ) AS positive_3c,
+                             AVG((indicators->'outcome_3c'->>'return_pct')::numeric) AS avg_return_3c,
+                             AVG((indicators->'outcome_3c'->>'mfe_pct')::numeric) AS avg_mfe_3c,
+                             AVG((indicators->'outcome_3c'->>'mae_pct')::numeric) AS avg_mae_3c,
+                             AVG((indicators->'outcome_6c'->>'return_pct')::numeric) AS avg_return_6c
+                           FROM signals
+                           WHERE created_at >=
+                             (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+                             AND indicators ? 'outcome_3c'"""
+                    )
+                    outcome_row = cursor.fetchone()
+                    cursor.execute(
                         """SELECT trim(engine_part) AS engine,
                                   COUNT(*) AS reviewed,
                                   COUNT(*) FILTER (WHERE feedback='good_entry') AS good_entry,
@@ -698,6 +715,18 @@ class StateStore:
             return {
                 "date_utc": datetime.now(timezone.utc).date().isoformat(),
                 "summary": summary,
+                "objective_outcomes": {
+                    "completed_3c": int(outcome_row[0] or 0),
+                    "completed_6c": int(outcome_row[1] or 0),
+                    "positive_3c": int(outcome_row[2] or 0),
+                    "win_rate_3c_pct": round(
+                        100.0 * int(outcome_row[2] or 0) / max(1, int(outcome_row[0] or 0)), 1
+                    ),
+                    "average_return_3c_pct": round(float(outcome_row[3] or 0), 5),
+                    "average_mfe_3c_pct": round(float(outcome_row[4] or 0), 5),
+                    "average_mae_3c_pct": round(float(outcome_row[5] or 0), 5),
+                    "average_return_6c_pct": round(float(outcome_row[6] or 0), 5),
+                },
                 "timing_guidance": timing_guidance,
                 "timing_adjustment_applied": False,
                 "minimum_feedback_for_guidance": 20,
