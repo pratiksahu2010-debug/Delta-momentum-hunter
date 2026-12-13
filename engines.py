@@ -67,8 +67,18 @@ class EngineSuite:
         self.engines: List[Any] = []
         self._init_engines()
 
+    GROUPS = {
+        "momentum": ("A1", "A2", "A5", "A8"),
+        "breakout": ("A3", "A4", "A6", "A7"),
+    }
+
     def _init_engines(self):
-        """Initialize all 8 engines."""
+        """Initialize only the four engines assigned to this independent bot."""
+        group = str(getattr(self.config, "ENGINE_GROUP", "momentum")).strip().lower()
+        if group not in self.GROUPS:
+            raise ValueError(
+                f"ENGINE_GROUP must be one of {tuple(self.GROUPS)}, got {group!r}"
+            )
         from engines_a1 import EngineA1
         from engines_a2 import EngineA2
         from engines_a3 import EngineA3
@@ -78,17 +88,16 @@ class EngineSuite:
         from engines_a7 import EngineA7
         from engines_a8 import EngineA8
 
-        self.engines = [
-            EngineA1(self.config),
-            EngineA2(self.config),
-            EngineA3(self.config),
-            EngineA4(self.config),
-            EngineA5(self.config),
-            EngineA6(self.config),
-            EngineA7(self.config),
-            EngineA8(self.config),
-        ]
-        logger.info("Initialized %d engines", len(self.engines))
+        implementations = {
+            "A1": EngineA1, "A2": EngineA2, "A3": EngineA3, "A4": EngineA4,
+            "A5": EngineA5, "A6": EngineA6, "A7": EngineA7, "A8": EngineA8,
+        }
+        selected = self.GROUPS[group]
+        self.engines = [implementations[name](self.config) for name in selected]
+        actual = tuple(engine.engine_name for engine in self.engines)
+        if actual != selected:
+            raise RuntimeError(f"Engine group mismatch: expected {selected}, got {actual}")
+        logger.info("Initialized %s engine group: %s", group, ", ".join(actual))
 
     def evaluate_all(
         self, symbol: str, ctx: Dict[str, Any]
