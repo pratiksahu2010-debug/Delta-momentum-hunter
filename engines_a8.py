@@ -30,12 +30,14 @@ class EngineA8:
         self.compare_last = int(config.A8_COMPARE_LAST)
         self.fresh_expansion = str(config.A8_FRESH_EXPANSION).lower() == "true"
 
-    def _get_daily_ranges(self, candles: List[Candle], target_ts: int) -> List[float]:
-        """Get list of prior daily ranges (high - low) for the given symbol."""
+    def _get_daily_ranges(self, candles: List[Candle], target_ts: int,
+                          daily_candles: Optional[List[Candle]] = None) -> List[float]:
+        """Get prior daily ranges from dedicated 1d bars or complete 5m days."""
         try:
             target_utc = datetime.fromtimestamp(target_ts, tz=timezone.utc)
             day_start = target_utc.replace(hour=0, minute=0, second=0, microsecond=0)
 
+            source_candles = daily_candles if daily_candles is not None else candles
             ranges = []
             for i in range(1, self.compare_last + 1):
                 prev_day_start = day_start - timedelta(days=i)
@@ -47,9 +49,13 @@ class EngineA8:
                     if prev_day_start_ts <= c.timestamp < prev_day_end_ts
                 ]
 
-                # A partial day can materially understate the daily range.
-                # Require near-complete 5m coverage before using it as a baseline.
-                if len(day_candles) < 274:
+                # Dedicated 1d bars are already complete daily aggregates.
+                # When falling back to 5m bars, retain the strict 274/288 test.
+                if daily_candles is not None:
+                    if not day_candles:
+                        logger.debug("A8: Missing daily bar for %s", prev_day_start.date())
+                        continue
+                elif len(day_candles) < 274:
                     logger.debug(
                         "A8: Incomplete historical UTC day %s (%d/288 candles)",
                         prev_day_start.date(), len(day_candles)
@@ -66,10 +72,11 @@ class EngineA8:
             logger.error("A8 daily range computation error: %s", e, exc_info=True)
             return []
 
-    def evaluate(self, candle: Candle, all_candles: List[Candle]) -> Optional[EngineResult]:
-        """Evaluate A8 Daily Range Expansion."""
+    def evaluate(self, candle: Candle, all_candles: List[Candle],
+                 daily_candles: Optional[List[Candle]] = None) -> Optional[EngineResult]:
+        """Evaluate A8 Daily Range Expansion using completed daily baseline bars."""
         try:
-            hist_ranges = self._get_daily_ranges(all_candles, candle.timestamp)
+            hist_ranges = self._get_daily_ranges(all_candles, candle.timestamp, daily_candles)
 
             if len(hist_ranges) < self.compare_last:
                 logger.debug(
