@@ -43,9 +43,10 @@ class EngineA4:
                 if utc_day_start_ts <= c.timestamp <= target_candle.timestamp
             ]
 
-            if not relevant_candles or len(relevant_candles) < self.vwap_lookback:
+            if len(relevant_candles) < self.vwap_lookback:
                 logger.debug("A4: Insufficient candles for VWAP (got %d, need %d)",
                              len(relevant_candles), self.vwap_lookback)
+                return None
 
             total_tpv = 0.0
             total_vol = 0.0
