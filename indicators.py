@@ -96,14 +96,20 @@ class IndicatorSuite:
         volumes = np.array([c.volume for c in candle_history])
 
         # --- ATR (Average True Range) ---
-        tr = np.maximum(np.maximum(highs - lows, np.abs(highs - opens)), np.abs(lows - opens))
-        # Shift by 1 for previous close; first TR = high - low
+        # Include gaps versus the previous candle close; preserve existing 14-bar SMA.
+        previous_closes = np.roll(closes, 1)
+        tr = np.maximum.reduce((
+            highs - lows,
+            np.abs(highs - previous_closes),
+            np.abs(lows - previous_closes),
+        ))
         tr[0] = highs[0] - lows[0]
-        atr = np.mean(tr[-14:])  # 14-period ATR (standard)
+        atr = float(np.mean(tr[-14:]))
 
         # --- ROC (Rate of Close) ---
-        roc_5 = (closes[-1] / closes[-self.roc_5] - 1) * 100 if len(closes) >= self.roc_5 else np.nan
-        roc_10 = (closes[-1] / closes[-self.roc_10] - 1) * 100 if len(closes) >= self.roc_10 else np.nan
+        # Compare with exactly N completed candles earlier.
+        roc_5 = (closes[-1] / closes[-1 - self.roc_5] - 1) * 100 if len(closes) > self.roc_5 else np.nan
+        roc_10 = (closes[-1] / closes[-1 - self.roc_10] - 1) * 100 if len(closes) > self.roc_10 else np.nan
 
         # --- EMA ---
         ema_9 = self._ema(closes, self.ema_fast)
@@ -117,19 +123,15 @@ class IndicatorSuite:
         bb_width = (bb_upper - bb_lower) / middle if middle != 0 else np.nan
         bb_percent = (closes[-1] - bb_lower) / (bb_upper - bb_lower) if (bb_upper - bb_lower) != 0 else np.nan
 
-        # --- VWAP (UTC-based) ---
-        # Simplified VWAP: typical price * volume cumulative / cumulative volume
-        # For UTC day VWAP, we need to group by UTC day
-        # This is a running VWAP from the start of the current UTC day
+        # --- VWAP (UTC day anchored) ---
         typical_price = (highs + lows + closes) / 3
-        cumulative_tpv = np.cumsum(typical_price * volumes)
-        cumulative_volume = np.cumsum(volumes)
-        # Find the start of the current UTC day for the first candle in history
-        # Simplified: just running VWAP from earliest candle
-        if cumulative_volume[-1] > 0:
-            vwap = cumulative_tpv[-1] / cumulative_volume[-1]
-        else:
-            vwap = np.nan
+        utc_day_start = int(candle.timestamp) - (int(candle.timestamp) % 86400)
+        timestamps = np.asarray([int(item.timestamp) for item in candle_history])
+        today_mask = timestamps >= utc_day_start
+        day_volume = volumes[today_mask]
+        day_tpv = typical_price[today_mask] * day_volume
+        total_day_volume = float(np.sum(day_volume))
+        vwap = float(np.sum(day_tpv) / total_day_volume) if total_day_volume > 0 else np.nan
 
         # --- Candle body/range measures ---
         candle_body = candle.close - candle.open
@@ -196,12 +198,12 @@ class IndicatorSuite:
         """Exponential Moving Average using pandas-style weighting."""
         if len(values) < period:
             return np.nan
-        # Use the standard EMA formula: EMA_t = (value_t * k) + EMA_{t-1} * (1-k)
-        # where k = 2 / (period + 1)
+        # Apply recursive EMA across available history, including the current
+        # completed candle (the previous loop accidentally omitted the latest).
         k = 2.0 / (period + 1.0)
-        ema = values[-period]  # start with the oldest value in the window
-        for v in values[-(period-1):-1]:
-            ema = v * k + ema * (1 - k)
+        ema = float(values[0])
+        for value in values[1:]:
+            ema = float(value) * k + ema * (1.0 - k)
         return float(ema)
 
     @staticmethod
@@ -219,34 +221,28 @@ class IndicatorSuite:
 
     @staticmethod
     def validate_candle(candle: Any) -> bool:
-        """Validate a candle has valid OHLCV data.
+        """Validate finite, internally consistent OHLCV without rejecting flat prints.
 
-        Rejects malformed or illiquid prints (zero-range, NaN, etc.).
+        A zero-range candle is valid market data. The scanner separately skips
+        it as a signal trigger while retaining it in historical context.
         """
         try:
+            import math
             if candle is None:
                 return False
-            if not all([candle.open, candle.high, candle.low, candle.close]):
+            values = (
+                float(candle.open), float(candle.high), float(candle.low),
+                float(candle.close), float(candle.volume),
+            )
+            if not all(math.isfinite(value) for value in values):
                 return False
-            # Reject zero-range candles (high == low == open == close)
-            if candle.high == candle.low:
+            open_, high, low, close, volume = values
+            if min(open_, high, low, close) <= 0 or volume < 0:
                 return False
-            # Reject if open > high or open < low (invalid OHLC)
-            if candle.open > candle.high or candle.open < candle.low:
+            if high < low or open_ < low or open_ > high:
                 return False
-            # Reject NaN or infinity
-            if any([
-                candle.open != candle.open,  # NaN check
-                candle.high != candle.high,
-                candle.low != candle.low,
-                candle.close != candle.close,
-            ]):
-                return False
-            # Basic sanity: high >= max(open, close) and low <= min(open, close)
-            if candle.high < max(candle.open, candle.close):
-                return False
-            if candle.low > min(candle.open, candle.close):
+            if close < low or close > high:
                 return False
             return True
-        except (TypeError, ValueError, AttributeError):
+        except (TypeError, ValueError, AttributeError, OverflowError):
             return False
