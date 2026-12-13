@@ -393,6 +393,11 @@ class BacktestEngine:
             by_direction.setdefault(trade.direction, []).append(trade)
         summary = summarize(trades)
         summary.update({
+            "total_trades": summary["trades"],
+            "win_count": summary["wins"],
+            "loss_count": summary["losses"],
+            "avg_win_pct": summary["avg_win_pct"],
+            "avg_loss_pct": summary["avg_loss_pct"],
             "max_drawdown_pct": max_dd,
             "engine_metrics": {key: summarize(value) for key, value in by_engine.items()},
             "symbol_metrics": {key: summarize(value) for key, value in by_symbol.items()},
