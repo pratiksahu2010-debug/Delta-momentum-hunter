@@ -55,36 +55,62 @@ class Orchestrator:
         if not engine_results:
             return agg
 
-        # Group results by direction (LONG vs SHORT)
-        # We don't want to mix opposite directions for the same symbol/candle
+        # Count one vote per evidence family when comparing opposite directions.
+        families = {
+            "Momentum": ["A1", "A7"],
+            "VolumeImpulse": ["A2", "A8"],
+            "LevelsBreakout": ["A3", "A6"],
+            "VolatilityMeanRev": ["A4", "A5"],
+        }
+
         long_results = [r for r in engine_results if r.direction == "LONG"]
         short_results = [r for r in engine_results if r.direction == "SHORT"]
+        valid_long = [r for r in long_results if r.should_send]
+        valid_short = [r for r in short_results if r.should_send]
 
-        # If both directions fired, treat them independently or pick the stronger one?
-        # Typically, contradictory signals for the same event should be flagged.
+        def directional_strength(results):
+            if not results:
+                return 0.0
+            active_families = {
+                family for family, engine_names in families.items()
+                if any(result.engine_name in engine_names for result in results)
+            }
+            max_score = max(float(result.score) for result in results)
+            return min(max_score + max(0, len(active_families) - 1), 10.0)
+
         if long_results and short_results:
             agg.rejection_reasons.append("Contradictory directions (LONG and SHORT) fired simultaneously")
             logger.warning(
-                "Contradictory signals for %s at %s: LONG=%d SHORT=%d",
-                symbol, candle_time, len(long_results), len(short_results),
+                "Contradictory signals for %s at %s: LONG=%d (valid=%d) SHORT=%d (valid=%d)",
+                symbol, candle_time, len(long_results), len(valid_long),
+                len(short_results), len(valid_short),
             )
-            # A tie is ambiguous; never resolve it by an arbitrary LONG bias.
-            if len(long_results) == len(short_results):
-                agg.rejection_reasons.append("Equal directional votes; signal rejected")
+
+        # Resolve conflicts by threshold-qualified directional strength, not raw
+        # engine counts. One weaker extra vote cannot overpower a stronger setup.
+        if valid_long and valid_short:
+            long_strength = directional_strength(valid_long)
+            short_strength = directional_strength(valid_short)
+            if abs(long_strength - short_strength) < 0.05:
+                agg.rejection_reasons.append(
+                    f"Directional strength tied (LONG={long_strength:.2f}, SHORT={short_strength:.2f}); rejected"
+                )
                 return agg
-
-        # Process the direction with the larger number of independent engine votes.
-        direction_results = long_results if len(long_results) > len(short_results) else short_results
-
-        if not direction_results:
-            return agg
-
-        # Filter by threshold (each engine result has its own threshold check)
-        valid_results = [r for r in direction_results if r.should_send]
-
-        if not valid_results:
+            direction_results = valid_long if long_strength > short_strength else valid_short
+            logger.info(
+                "Conflict resolved for %s: LONG strength=%.2f SHORT strength=%.2f winner=%s",
+                symbol, long_strength, short_strength,
+                "LONG" if long_strength > short_strength else "SHORT",
+            )
+        elif valid_long:
+            direction_results = valid_long
+        elif valid_short:
+            direction_results = valid_short
+        else:
             agg.rejection_reasons.append("No engine reached its individual threshold")
             return agg
+
+        valid_results = direction_results
 
         # Consolidation: multiple engines → one consolidated signal
         agg.signals = valid_results
@@ -97,13 +123,6 @@ class Orchestrator:
         # 2. Volume/Impulse (A2, A8)
         # 3. Levels/Breakout (A3, A6)
         # 4. Volatility/Mean-Reversion (A4, A5)
-
-        families = {
-            "Momentum": ["A1", "A7"],
-            "VolumeImpulse": ["A2", "A8"],
-            "LevelsBreakout": ["A3", "A6"],
-            "VolatilityMeanRev": ["A4", "A5"],
-        }
 
         active_families = set()
         for r in valid_results:
