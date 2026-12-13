@@ -13,7 +13,7 @@ to prevent repeated alerts."
 import logging
 import numpy as np
 import os
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 
 from indicators import IndicatorResult
 from data_feed import Candle
