@@ -1,17 +1,8 @@
-"""
-orchestrator.py — Engine scheduling, aggregation, and conflict arbitration.
-
-From Bot A doc:
-- Aggregate results from multiple independent engines.
-- Consolidate multiple engines firing on the same event into one alert/trade.
-- Retain engine attribution and prevent correlated score inflation.
-- Log score components, vetoes and rejection reasons.
-- Scores are configurable and normalized to 10. Default alert threshold 7.
-- Count one vote per evidence family.
-"""
-
+"""Signal aggregation, direction arbitration and entry-quality assessment."""
 import logging
-from typing import List, Dict, Any, Optional
+import math
+from datetime import datetime, timezone
+from typing import List, Dict, Any
 from dataclasses import dataclass, field
 
 from engines import EngineResult
@@ -21,7 +12,7 @@ logger = logging.getLogger("bot_a.orchestrator")
 
 @dataclass
 class AggregatedResult:
-    """Consolidated result from multiple engines firing on the same event."""
+    """Consolidated result from independent engines."""
     symbol: str
     candle_time: int
     signals: List[EngineResult] = field(default_factory=list)
@@ -31,163 +22,226 @@ class AggregatedResult:
 
 
 class Orchestrator:
-    """Orchestrate engine evaluation and result aggregation."""
+    """Aggregate only threshold-qualified evidence and assess entry location."""
+
+    FAMILIES = {
+        "Momentum": {"A1", "A7"},
+        "VolumeImpulse": {"A2", "A8"},
+        "LevelsBreakout": {"A3", "A6"},
+        "VolatilityMeanRev": {"A4", "A5"},
+    }
+    # A conflict smaller than this is not a defensible directional edge.
+    CONFLICT_MARGIN = 0.75
 
     def __init__(self, config: Any, engines: Any, indicators: Any):
         self.config = config
         self.engines = engines
         self.indicators = indicators
-        # Configurable alert threshold (1-10 scale)
         self.threshold = float(config.DEFAULT_ALERT_THRESHOLD)
 
+    @staticmethod
+    def _qualified(result: EngineResult) -> bool:
+        """Defend the aggregation boundary against malformed/weak engine output."""
+        try:
+            score = float(result.score)
+            threshold = float(result.threshold)
+            return (
+                result.direction in ("LONG", "SHORT")
+                and bool(result.conditions_met)
+                and math.isfinite(score)
+                and math.isfinite(threshold)
+                and 0.0 <= score <= 10.0
+                and score >= threshold
+            )
+        except (TypeError, ValueError, AttributeError):
+            return False
+
+    @classmethod
+    def _direction_strength(cls, results: List[EngineResult]) -> float:
+        """Blend best engine with mean evidence; correlated engines don't stack."""
+        by_family: Dict[str, List[float]] = {}
+        for result in results:
+            family = next(
+                (name for name, members in cls.FAMILIES.items()
+                 if result.engine_name in members),
+                result.engine_name,
+            )
+            by_family.setdefault(family, []).append(float(result.score))
+
+        # First average engines within each family, then average families so
+        # A1+A7 cannot count twice as much as an independent family.
+        family_scores = [sum(scores) / len(scores) for scores in by_family.values()]
+        if not family_scores:
+            return 0.0
+        best = max(family_scores)
+        mean = sum(family_scores) / len(family_scores)
+        return 0.70 * best + 0.30 * mean
+
+    @staticmethod
+    def _entry_assessment(ctx: Dict[str, Any], direction: str) -> Dict[str, Any]:
+        """Measure entry stretch from existing candle/ATR/VWAP data; no new indicators."""
+        candle = ctx.get("candle")
+        ind = ctx.get("indicators")
+        result = {"entry_quality": None, "vwap_distance_atr": None,
+                  "candle_body_atr": None, "entry_flags": []}
+        if candle is None or ind is None:
+            result["entry_flags"].append("entry_metrics_unavailable")
+            return result
+
+        try:
+            atr = float(ind.atr)
+            vwap = float(ind.vwap)
+            body = abs(float(candle.close) - float(candle.open))
+            if not math.isfinite(atr) or atr <= 0:
+                result["entry_flags"].append("atr_unavailable")
+                return result
+
+            body_atr = body / atr
+            result["candle_body_atr"] = round(body_atr, 2)
+            if math.isfinite(vwap) and vwap > 0:
+                distance = abs(float(candle.close) - vwap) / atr
+                result["vwap_distance_atr"] = round(distance, 2)
+            else:
+                distance = None
+                result["entry_flags"].append("vwap_unavailable")
+
+            # This is a diagnostic quality score, not an additional indicator
+            # veto. Extreme extension is flagged for the alert and outcome audit.
+            quality = 10.0
+            if distance is not None:
+                if distance > 3.0:
+                    quality -= 3.0
+                    result["entry_flags"].append("very_extended_from_vwap")
+                elif distance > 2.0:
+                    quality -= 1.5
+                    result["entry_flags"].append("extended_from_vwap")
+            if body_atr > 1.5:
+                quality -= 2.0
+                result["entry_flags"].append("large_signal_candle")
+            elif body_atr > 1.0:
+                quality -= 1.0
+                result["entry_flags"].append("expanded_signal_candle")
+
+            close_location = float(ind.close_location)
+            if math.isfinite(close_location):
+                directional_close = close_location if direction == "LONG" else -close_location
+                if directional_close < 0.0:
+                    quality -= 2.0
+                    result["entry_flags"].append("close_against_direction")
+                elif directional_close < 0.25:
+                    quality -= 1.0
+                    result["entry_flags"].append("weak_directional_close")
+
+            result["entry_quality"] = round(max(0.0, min(10.0, quality)), 1)
+            return result
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            result["entry_flags"].append("entry_metrics_invalid")
+            return result
+
     def aggregate(self, engine_results: List[EngineResult], ctx: Dict[str, Any]) -> AggregatedResult:
-        """Aggregate results from multiple engines firing on the same event.
-
-        - Consolidation: same symbol + same direction + same candle time → one alert.
-        - Prevent correlated score inflation: count one vote per evidence family.
-        - Retain engine attribution.
-        """
         symbol = ctx.get("symbol", "unknown")
-        candle_time = ctx.get("timestamp", 0)
-
+        candle_time = int(ctx.get("timestamp", 0) or 0)
         agg = AggregatedResult(symbol=symbol, candle_time=candle_time)
-
         if not engine_results:
             return agg
 
-        # Count one vote per evidence family when comparing opposite directions.
-        families = {
-            "Momentum": ["A1", "A7"],
-            "VolumeImpulse": ["A2", "A8"],
-            "LevelsBreakout": ["A3", "A6"],
-            "VolatilityMeanRev": ["A4", "A5"],
-        }
-
-        long_results = [r for r in engine_results if r.direction == "LONG"]
-        short_results = [r for r in engine_results if r.direction == "SHORT"]
-        valid_long = [r for r in long_results if r.should_send]
-        valid_short = [r for r in short_results if r.should_send]
-
-        def directional_strength(results):
-            if not results:
-                return 0.0
-            active_families = {
-                family for family, engine_names in families.items()
-                if any(result.engine_name in engine_names for result in results)
-            }
-            max_score = max(float(result.score) for result in results)
-            return min(max_score + max(0, len(active_families) - 1), 10.0)
-
-        if long_results and short_results:
-            agg.rejection_reasons.append("Contradictory directions (LONG and SHORT) fired simultaneously")
-            logger.warning(
-                "Contradictory signals for %s at %s: LONG=%d (valid=%d) SHORT=%d (valid=%d)",
-                symbol, candle_time, len(long_results), len(valid_long),
-                len(short_results), len(valid_short),
+        qualified = [r for r in engine_results if self._qualified(r)]
+        rejected_count = len(engine_results) - len(qualified)
+        if rejected_count:
+            agg.rejection_reasons.append(
+                f"{rejected_count} engine result(s) failed condition/threshold/finite-score validation"
             )
-
-        # Resolve conflicts by threshold-qualified directional strength, not raw
-        # engine counts. One weaker extra vote cannot overpower a stronger setup.
-        if valid_long and valid_short:
-            long_strength = directional_strength(valid_long)
-            short_strength = directional_strength(valid_short)
-            if abs(long_strength - short_strength) < 0.05:
-                agg.rejection_reasons.append(
-                    f"Directional strength tied (LONG={long_strength:.2f}, SHORT={short_strength:.2f}); rejected"
-                )
-                return agg
-            direction_results = valid_long if long_strength > short_strength else valid_short
-            logger.info(
-                "Conflict resolved for %s: LONG strength=%.2f SHORT strength=%.2f winner=%s",
-                symbol, long_strength, short_strength,
-                "LONG" if long_strength > short_strength else "SHORT",
-            )
-        elif valid_long:
-            direction_results = valid_long
-        elif valid_short:
-            direction_results = valid_short
-        else:
+        if not qualified:
             agg.rejection_reasons.append("No engine reached its individual threshold")
             return agg
 
-        valid_results = direction_results
+        long_results = [r for r in qualified if r.direction == "LONG"]
+        short_results = [r for r in qualified if r.direction == "SHORT"]
+        if long_results and short_results:
+            long_strength = self._direction_strength(long_results)
+            short_strength = self._direction_strength(short_results)
+            margin = abs(long_strength - short_strength)
+            logger.warning(
+                "Directional conflict %s %s: LONG=%.2f SHORT=%.2f margin=%.2f",
+                symbol, candle_time, long_strength, short_strength, margin,
+            )
+            if margin < self.CONFLICT_MARGIN:
+                agg.rejection_reasons.append(
+                    f"Ambiguous directional conflict (LONG={long_strength:.2f}, "
+                    f"SHORT={short_strength:.2f}, margin={margin:.2f})"
+                )
+                return agg
+            direction_results = long_results if long_strength > short_strength else short_results
+        else:
+            direction_results = long_results or short_results
 
-        # Consolidation: multiple engines → one consolidated signal
-        agg.signals = valid_results
-        agg.engine_attribution = [r.engine_name for r in valid_results]
+        direction = direction_results[0].direction
+        # One average per independent evidence family; no additive score inflation.
+        family_scores: Dict[str, List[float]] = {}
+        for result in direction_results:
+            family = next(
+                (name for name, members in self.FAMILIES.items()
+                 if result.engine_name in members),
+                result.engine_name,
+            )
+            family_scores.setdefault(family, []).append(float(result.score))
+        family_means = [sum(values) / len(values) for values in family_scores.values()]
+        combined_score = round(sum(family_means) / len(family_means), 1)
+        assessment = self._entry_assessment(ctx, direction)
 
-        # Combined score calculation
-        # Rule: Count one vote per evidence family to prevent correlated inflation.
-        # Evidence families:
-        # 1. Momentum (A1, A7)
-        # 2. Volume/Impulse (A2, A8)
-        # 3. Levels/Breakout (A3, A6)
-        # 4. Volatility/Mean-Reversion (A4, A5)
-
-        active_families = set()
-        for r in valid_results:
-            for family, engine_names in families.items():
-                if r.engine_name in engine_names:
-                    active_families.add(family)
-
-        # Base score is the maximum score from any firing engine
-        max_engine_score = max(r.score for r in valid_results)
-
-        # Bonus for additional evidence families (not correlated)
-        # +1.0 point per additional unique family, capped at score 10
-        family_bonus = (len(active_families) - 1) * 1.0 if len(active_families) > 0 else 0
-        agg.combined_score = min(max_engine_score + family_bonus, 10.0)
-
+        # Keep entry quality separate from setup strength. Do not mutate engine
+        # result objects: other diagnostics and attribution may still reference them.
+        attribution = [r.engine_name for r in direction_results]
+        detail_parts = [str(r.details) for r in direction_results if r.details]
+        entry_text = (
+            f"Entry quality={assessment['entry_quality']}/10; "
+            f"VWAP distance={assessment['vwap_distance_atr']} ATR; "
+            f"signal body={assessment['candle_body_atr']} ATR; "
+            f"flags={','.join(assessment['entry_flags']) or 'none'}"
+        )
+        representative = max(direction_results, key=lambda r: float(r.score))
+        consolidated = EngineResult(
+            engine_name="+".join(attribution),
+            symbol=representative.symbol,
+            direction=direction,
+            candle_time=representative.candle_time,
+            threshold=representative.threshold,
+            score=combined_score,
+            conditions_met=True,
+            details=("Independent-family evidence: " + ", ".join(sorted(family_scores))
+                     + ". " + entry_text + ". " + " | ".join(detail_parts)),
+            timestamp=representative.timestamp,
+        )
+        agg.signals = [consolidated]
+        agg.combined_score = combined_score
+        agg.engine_attribution = attribution
         logger.info(
-            "Aggregated %d engines for %s: combined_score=%.1f, families=%s, engines=%s",
-            len(valid_results), symbol, agg.combined_score,
-            list(active_families), agg.engine_attribution
+            "Signal qualified %s %s score=%.1f entry_quality=%s families=%s engines=%s",
+            symbol, direction, combined_score, assessment["entry_quality"],
+            sorted(family_scores), attribution,
         )
-
-        # Emit one consolidated notification, not one Telegram message per engine.
-        # Keep the strongest engine as the representative and preserve attribution in its name/details.
-        representative = max(valid_results, key=lambda result: result.score)
-        representative.engine_name = "+".join(agg.engine_attribution)
-        representative.score = agg.combined_score
-        representative.details = (
-            f"Consolidated evidence from {', '.join(agg.engine_attribution)}; "
-            f"families={', '.join(sorted(active_families))}. "
-            + " | ".join(str(result.details) for result in valid_results)
-        )
-        agg.signals = [representative]
-
         return agg
 
     def format_alert(self, aggregated: AggregatedResult) -> str:
-        """Format a consolidated alert for Telegram dispatch."""
         if not aggregated.signals:
             return ""
-
-        first_sig = aggregated.signals[0]
-        direction_emoji = "🟢 LONG" if first_sig.direction == "LONG" else "🔴 SHORT"
-
-        # TradingView link
-        # DELTAIN:{SYMBOL}.P
+        signal = aggregated.signals[0]
+        direction_emoji = "🟢 LONG" if signal.direction == "LONG" else "🔴 SHORT"
         tv_symbol = f"DELTAIN:{aggregated.symbol}.P"
         tv_link = f"https://www.tradingview.com/chart/?symbol={tv_symbol}"
-
-        lines = [
+        when = datetime.fromtimestamp(
+            aggregated.candle_time, tz=timezone.utc
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        return "\n".join([
             f"{direction_emoji} Signal for {aggregated.symbol}",
-            f"Score: {aggregated.combined_score:.1f}/10",
+            f"Setup strength: {aggregated.combined_score:.1f}/10",
             f"Engines: {', '.join(aggregated.engine_attribution)}",
-            f"Time (UTC): {datetime.fromtimestamp(aggregated.candle_time, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}",
+            f"Time (UTC): {when}",
             "",
             f"🔗 [Open TradingView Chart]({tv_link})",
-        ]
+            f"\nDetails: {signal.details}",
+        ])
 
-        # Add brief details from the primary (strongest) engine
-        primary = max(aggregated.signals, key=lambda s: s.score)
-        lines.append(f"\nDetails: {primary.details}")
-
-        return "\n".join(lines)
-
-
-# --- Factory ---
 
 def create_orchestrator(config: Any, engines: Any, indicators: Any) -> Orchestrator:
     return Orchestrator(config, engines, indicators)
