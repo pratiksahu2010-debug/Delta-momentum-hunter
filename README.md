@@ -115,9 +115,15 @@ Walk-forward validation or out-of-sample replay. Report per-engine and consolida
 Run the repaired no-lookahead replay against public Delta Exchange candle history:
 
 ```bash
-python run_backtest.py --days 30 --symbols BTCUSD,ETHUSD,SOLUSD
+python run_backtest.py --days 30 --symbols BTCUSD,ETHUSD,SOLUSD --group momentum
+python run_backtest.py --days 30 --symbols BTCUSD,ETHUSD,SOLUSD --group breakout
 ```
 
+The two group runs use the proposed split:
+- Momentum: A1 + A2 + A5 + A8
+- Breakout & Structure: A3 + A4 + A6 + A7
+
+For a single-engine diagnostic, use `--engines A1` (or another A1–A8 name).
 Use the full configured symbol universe only when the API budget and runtime allow it:
 
 ```bash
