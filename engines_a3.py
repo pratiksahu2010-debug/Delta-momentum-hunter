@@ -79,22 +79,41 @@ class EngineA3:
     def _get_prior_week_levels(self, candle: Candle, all_candles: List[Candle]) -> Optional[Dict[str, float]]:
         """Get prior-week high/low from candle history."""
         try:
-            candle_ts = candle.timestamp
-            week_start_ts = candle_ts - 7 * 86400
+            candle_utc = datetime.fromtimestamp(candle.timestamp, tz=timezone.utc)
+            current_week_start = (
+                candle_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+                - timedelta(days=candle_utc.weekday())
+            )
+            prior_week_start = current_week_start - timedelta(days=7)
+            start_ts = int(prior_week_start.timestamp())
+            end_ts = int(current_week_start.timestamp())
 
+            # Only calculate a previous-calendar-week level when the input
+            # actually covers that whole week. Partial rolling windows create
+            # false highs/lows and must not be presented as weekly levels.
             relevant_candles = [
-                c for c in all_candles
-                if week_start_ts <= c.timestamp < candle.timestamp
+                c for c in all_candles if start_ts <= c.timestamp < end_ts
             ]
-
             if not relevant_candles:
-                logger.debug("A3: No relevant weekly candles found")
+                logger.debug("A3: No prior-calendar-week candles found")
+                return None
+            expected_bars = 7 * 24 * 12
+            coverage_ok = (
+                min(c.timestamp for c in relevant_candles) <= start_ts + 300
+                and max(c.timestamp for c in relevant_candles) >= end_ts - 600
+                and len(relevant_candles) >= int(expected_bars * 0.95)
+            )
+            if not coverage_ok:
+                logger.debug(
+                    "A3: Incomplete prior-week history; weekly level disabled "
+                    "(bars=%d expected=%d)", len(relevant_candles), expected_bars
+                )
                 return None
 
-            pwh = max(c.high for c in relevant_candles)
-            pwl = min(c.low for c in relevant_candles)
-
-            return {"pwh": pwh, "pwl": pwl}
+            return {
+                "pwh": max(c.high for c in relevant_candles),
+                "pwl": min(c.low for c in relevant_candles),
+            }
 
         except Exception as e:
             logger.error("A3 prior week levels error: %s", e, exc_info=True)
