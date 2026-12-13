@@ -50,6 +50,8 @@ state_store = None
 telegram = None
 config = None
 _WORKER_HEALTH = {"state": "starting", "last_cycle_at": None, "last_error": None}
+import threading
+_CYCLE_LOCK = threading.Lock()
 
 # Cached hybrid universe: 60 stable core markets + 40 rotating active markets.
 _UNIVERSE_CACHE = {"refreshed_at": 0, "core": [], "dynamic": [], "catalog_count": 0}
@@ -65,11 +67,38 @@ def handle_sigterm(signum, frame):
     sys.exit(0)
 
 
+def validate_production_config(cfg):
+    """Fail startup rather than silently run a bot that cannot persist or alert."""
+    required = {
+        "NEON_DB_URL": cfg.NEON_DB_URL,
+        "TELEGRAM_BOT_TOKEN": cfg.TELEGRAM_BOT_TOKEN,
+        "TELEGRAM_CHAT_ID": cfg.TELEGRAM_CHAT_ID,
+        "TELEGRAM_HMAC_SECRET": cfg.TELEGRAM_HMAC_SECRET,
+        "FEEDBACK_BASE_URL": os.getenv("FEEDBACK_BASE_URL", ""),
+        "STATS_SECRET_KEY": os.getenv("STATS_SECRET_KEY", ""),
+    }
+    missing = [key for key, value in required.items() if not str(value or "").strip()]
+    if missing:
+        raise RuntimeError("Missing required production environment variables: " + ", ".join(missing))
+    if cfg.ENGINE_GROUP not in EngineSuite.GROUPS:
+        raise RuntimeError("ENGINE_GROUP must be momentum or breakout")
+    if cfg.BOT_ID != cfg.ENGINE_GROUP:
+        raise RuntimeError("BOT_ID must match ENGINE_GROUP to isolate durable event keys")
+    if len(cfg.TELEGRAM_HMAC_SECRET) < 32:
+        raise RuntimeError("TELEGRAM_HMAC_SECRET must be at least 32 characters")
+    feedback_url = os.getenv("FEEDBACK_BASE_URL", "")
+    if not feedback_url.startswith("https://") or not feedback_url.rstrip("/").endswith("/fb"):
+        raise RuntimeError("FEEDBACK_BASE_URL must be this service's HTTPS URL ending in /fb")
+    if cfg.PRIMARY_TIMEFRAME != "5m":
+        raise RuntimeError("This production bot currently supports PRIMARY_TIMEFRAME=5m only")
+
+
 def initialize():
-    """Initialize all components."""
+    """Initialize all components after validating required production credentials."""
     global data_feed, indicators, engines, orchestrator, state_store, telegram, config
 
     config = get_config()
+    validate_production_config(config)
 
     # Initialize data feed (Delta India REST + WebSocket)
     data_feed = DataFeed(config)
@@ -101,6 +130,9 @@ def initialize():
 def run_cycle():
     """Fetch completed candles and evaluate the configured symbol universe."""
     global data_feed, indicators, engines, orchestrator, state_store, telegram, config
+    if not _CYCLE_LOCK.acquire(blocking=False):
+        logger.warning("Scan cycle skipped: another cycle is already running")
+        return
     _WORKER_HEALTH.update({"state": "scanning", "last_error": None})
 
     async def fetch_histories():
@@ -492,6 +524,8 @@ def run_cycle():
             asyncio.run(data_feed.close())
         except Exception:
             logger.debug("Data feed cleanup skipped", exc_info=True)
+        finally:
+            _CYCLE_LOCK.release()
 
 
 def main():
@@ -554,15 +588,31 @@ def run_web_mode():
 
     @app.route("/ping", methods=["GET", "HEAD"])
     def ping():
-        """Return HTTP 200 and expose scanner heartbeat for external monitoring."""
+        """Silent keep-alive endpoint; detailed worker status is exposed at /health."""
+        return "", 204
+
+    @app.route("/health", methods=["GET"])
+    def health():
         from flask import jsonify
         import time
         last_cycle = _WORKER_HEALTH.get("last_cycle_at")
         age = int(time.time() - last_cycle) if last_cycle else None
-        healthy = _WORKER_HEALTH.get("state") == "running" and age is not None and age <= max(900, config.EVAL_INTERVAL * 3 if config else 900)
+        worker_state = _WORKER_HEALTH.get("state")
+        healthy = (
+            worker_state == "scanning"
+            or (worker_state == "running" and age is not None
+                and age <= max(900, config.EVAL_INTERVAL * 3 if config else 900))
+        )
+        active_engines = [
+            getattr(engine, "engine_name", engine.__class__.__name__)
+            for engine in getattr(engines, "engines", [])
+        ]
         return jsonify({
             "status": "ok" if healthy else "degraded",
-            "worker": _WORKER_HEALTH.get("state"),
+            "bot_id": getattr(config, "BOT_ID", None),
+            "engine_group": getattr(config, "ENGINE_GROUP", None),
+            "engines": active_engines,
+            "worker": worker_state,
             "last_cycle_age_seconds": age,
             "last_error": _WORKER_HEALTH.get("last_error"),
         }), 200 if healthy else 503

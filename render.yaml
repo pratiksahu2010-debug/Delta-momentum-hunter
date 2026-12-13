@@ -1,48 +1,76 @@
-# render.yaml — Render free web service configuration
+# Two isolated signal-only bots. Each service loads exactly four engines.
+# Use an always-on paid instance: free web services sleep and are not suitable
+# for continuous market scanning. Secrets are configured in the Render Dashboard.
 
 services:
   - type: web
-    name: bot-a-signal-bot
+    name: delta-momentum-hunter
     runtime: python
-    plan: free
-    # Build command
-    buildCommand: "pip install -r requirements.txt"
-    # Start command - runs in web mode with /ping endpoint
-    startCommand: "python bot_a.py --web"
-    # Auto-deploy on push to main
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot_a.py --web
     autoDeploy: true
-    # Environment variables (set in Render dashboard, not here)
+    healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
-        value: "3.11"
-      # Secrets - SET THESE IN RENDER DASHBOARD:
-      # DELTA_BASE_URL: https://api.india.delta.exchange/v2
-      # DELTA_WS_URL: wss://api.india.delta.exchange/ws
-      # DELTA_SYMBOLS: BTCUSD,ETHUSD,SOLUSD,... (comma-separated list of up to 100 symbols)
-      # NEON_DB_URL: postgresql://user:pass@host/db?sslmode=require
-      # TELEGRAM_BOT_TOKEN: your_bot_token
-      # TELEGRAM_CHAT_ID: your_chat_id
-      # TELEGRAM_HMAC_SECRET: your_hmac_secret_min_32_chars
-      # FEEDBACK_BASE_URL: https://your-app.onrender.com/fb
-      # STATS_SECRET_KEY: your_stats_secret
-      # REPORT_SECRET_KEY: your_report_secret
-      # DEFAULT_ALERT_THRESHOLD: 7
-      # A1_ATR_MULTIPLIER: 2.0
-      # A2_REL_VOL: 1.8
-      # ... other engine thresholds
+        value: "3.11.9"
+      - key: ENGINE_GROUP
+        value: momentum
+      - key: BOT_ID
+        value: momentum
+      - key: SQLITE_PATH
+        value: /tmp/momentum_hunter.sqlite
+      - key: PRIMARY_TIMEFRAME
+        value: 5m
+      - key: EVAL_INTERVAL
+        value: "300"
+      - key: DELTA_MAX_SYMBOLS
+        value: "100"
+      - key: NEON_DB_URL
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: TELEGRAM_HMAC_SECRET
+        sync: false
+      - key: FEEDBACK_BASE_URL
+        sync: false
+      - key: STATS_SECRET_KEY
+        sync: false
 
-# Disk for SQLite (ephemeral, survives restarts within the same deploy)
-disks:
-  - name: bot-data
-    mountPath: /opt/render/project/src/data
-    sizeGB: 1
-
-# Health check for Render (uses our /ping endpoint)
-healthCheckPath: /ping
-
-# Optional: add a cron job to trigger evaluation every minute
-# cronJobs:
-#   - name: bot-a-evaluation
-#     schedule: "*/1 * * * *"  # every minute
-#     command: "curl -X POST https://your-app.onrender.com/run"
-#     timezone: UTC
+  - type: web
+    name: delta-breakout-structure-hunter
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot_a.py --web
+    autoDeploy: true
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: ENGINE_GROUP
+        value: breakout
+      - key: BOT_ID
+        value: breakout
+      - key: SQLITE_PATH
+        value: /tmp/breakout_structure_hunter.sqlite
+      - key: PRIMARY_TIMEFRAME
+        value: 5m
+      - key: EVAL_INTERVAL
+        value: "300"
+      - key: DELTA_MAX_SYMBOLS
+        value: "100"
+      - key: NEON_DB_URL
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: TELEGRAM_HMAC_SECRET
+        sync: false
+      - key: FEEDBACK_BASE_URL
+        sync: false
+      - key: STATS_SECRET_KEY
+        sync: false

@@ -2,7 +2,7 @@ name: Engine regression tests
 
 on:
   push:
-    branches: [fix/engine-p0-p1]
+    branches: [fix/engine-p0-p1, feat/two-production-engine-bots]
   pull_request:
     branches: [main]
 

@@ -197,13 +197,17 @@ class StateStore:
 
     # --- Durable notification idempotency and delivery state ---
 
-    @staticmethod
-    def notification_identity(signal: Any, timeframe: str = "5m") -> Tuple[str, str]:
-        """Identity is one direction per symbol/timeframe/completed candle, not per engine."""
-        identity = "|".join((str(signal.symbol).upper(), str(timeframe).lower(),
+    def notification_identity(self, signal: Any, timeframe: str = "5m") -> Tuple[str, str]:
+        """Deduplicate only the exact bot + symbol + direction + candle event.
+
+        The two independent bots share Neon safely because BOT_ID is part of
+        the durable key. No rolling fingerprint/cooldown suppression is applied.
+        """
+        bot_id = str(getattr(self.config, "BOT_ID", "default")).strip().lower()
+        identity = "|".join((bot_id, str(signal.symbol).upper(), str(timeframe).lower(),
                              str(signal.direction).upper(), str(int(signal.candle_time))))
         event_key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
-        fingerprint_source = "|".join((str(signal.symbol).upper(), str(timeframe).lower(),
+        fingerprint_source = "|".join((bot_id, str(signal.symbol).upper(), str(timeframe).lower(),
             str(signal.direction).upper(), str(signal.engine_name), str(signal.details).strip()))
         fingerprint = hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest()
         return event_key, fingerprint
@@ -225,15 +229,7 @@ class StateStore:
                                 """INSERT INTO notification_events
                                    (event_key,symbol,timeframe,direction,candle_time,
                                     setup_fingerprint,status,score,payload)
-                                   SELECT %s,%s,%s,%s,%s,%s,'reserved',%s,%s
-                                   WHERE NOT EXISTS (
-                                       SELECT 1 FROM notification_events prior
-                                       WHERE prior.setup_fingerprint=%s
-                                         AND prior.status='delivered'
-                                         AND prior.candle_time < %s
-                                         AND prior.candle_time >= %s
-                                         AND COALESCE(prior.score,0) >= %s
-                                   )
+                                   VALUES (%s,%s,%s,%s,%s,%s,'reserved',%s,%s)
                                    ON CONFLICT (event_key) DO UPDATE
                                    SET status='reserved', score=EXCLUDED.score,
                                        payload=EXCLUDED.payload, updated_at=CURRENT_TIMESTAMP
@@ -242,11 +238,7 @@ class StateStore:
                                           AND notification_events.updated_at < CURRENT_TIMESTAMP - INTERVAL '2 minutes')
                                    RETURNING event_key""",
                                 (event_key, signal.symbol, timeframe, signal.direction,
-                                 int(signal.candle_time), fingerprint, float(signal.score), encoded,
-                                 fingerprint, int(signal.candle_time),
-                                 int(signal.candle_time) - 4 * {"1m":60,"3m":180,"5m":300,"15m":900,
-                                 "30m":1800,"1h":3600,"2h":7200,"4h":14400}.get(timeframe,300),
-                                 float(signal.score)))
+                                 int(signal.candle_time), fingerprint, float(signal.score), encoded))
                             if cursor.fetchone() is None:
                                 return None
                 self._neon_notification_keys.add(event_key)
