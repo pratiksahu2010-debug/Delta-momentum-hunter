@@ -44,8 +44,10 @@ class EngineA8:
                 prev_day_start_ts = int(prev_day_start.timestamp())
                 prev_day_end_ts = prev_day_start_ts + 86400
 
+                # Use the selected source: dedicated 1d bars when supplied,
+                # otherwise aggregate the 5m history for that UTC date.
                 day_candles = [
-                    c for c in candles
+                    c for c in source_candles
                     if prev_day_start_ts <= c.timestamp < prev_day_end_ts
                 ]
 
@@ -120,10 +122,20 @@ class EngineA8:
             if not is_expanded:
                 return None
 
-            mid_point = (current_high + current_low) / 2
-            if candle.close > mid_point:
+            # Range expansion alone is not directional. Require price to be
+            # on the correct side of the UTC day open and making progress
+            # versus the previous completed 5m close.
+            day_open = current_day_candles[0].open
+            previous = next(
+                (bar for bar in reversed(all_candles)
+                 if int(bar.timestamp) < int(candle.timestamp)),
+                None,
+            )
+            if previous is None:
+                return None
+            if candle.close > day_open and candle.close > previous.close:
                 direction = "LONG"
-            elif candle.close < mid_point:
+            elif candle.close < day_open and candle.close < previous.close:
                 direction = "SHORT"
             else:
                 return None
