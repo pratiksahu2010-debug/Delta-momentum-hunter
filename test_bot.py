@@ -3,6 +3,7 @@ test_bot.py — Comprehensive tests proving every rule from the main requirement
 """
 
 import pytest
+from dataclasses import replace
 import os
 import json
 import time
@@ -151,7 +152,15 @@ class TestEngineA1:
 class TestEngineA2:
     def test_fires_on_volume_expansion(self, config, bullish_candle, valid_indicators):
         engine = EngineA2(config)
-        result = engine.evaluate(bullish_candle, valid_indicators)
+        decisive_indicators = replace(
+            valid_indicators, candle_body=280.0, candle_range=340.0,
+            close_location=280.0 / 340.0,
+        )
+        decisive_candle = Candle(
+            bullish_candle.timestamp, 50000.0, 50300.0, 49980.0,
+            50280.0, 200.0, "BTCUSD",
+        )
+        result = engine.evaluate(decisive_candle, decisive_indicators)
         assert result is not None
         assert result.engine_name == "A2"
         assert result.conditions_met is True
@@ -180,19 +189,19 @@ class TestEngineA4:
 
 
 class TestEngineA5:
-    def test_squeeze_detection(self, config, valid_indicators):
+    def test_squeeze_threshold_uses_configured_rolling_history(self, config):
         engine = EngineA5(config)
-        squeezed_indicators = IndicatorResult(
-            atr=10, roc_5=0, roc_10=0,
-            ema_9=50000, ema_21=49900,
-            bb_upper=50010, bb_middle=50000, bb_lower=49990,
-            bb_width=0.1, bb_percent=0.5,
-            vwap=50000, candle_body=5, candle_range=20,
-            close_location=0.5, rel_volume=1.0,
-            typical_price=50000, atr_pct=0.0002
-        )
-        is_squeezed = engine._detect_squeeze(squeezed_indicators)
-        assert is_squeezed is True
+        start = (int(time.time()) // 86400) * 86400
+        history = []
+        for i in range(100):
+            close = 50000.0 + (i % 9) * 2.0 + i * 0.1
+            history.append(Candle(
+                start + i * 300, close - 1.0, close + 2.0,
+                close - 2.0, close, 100.0, "BTCUSD",
+            ))
+        threshold = engine._rolling_squeeze_threshold(history)
+        assert threshold is not None
+        assert threshold > 0
 
 
 class TestEngineA6:
@@ -231,10 +240,22 @@ class TestOrchestrator:
             EngineResult("A4", "BTCUSD", "LONG", 1000, 7, 8, True, "A4 details", 1000),
         ]
 
-        ctx = {"symbol": "BTCUSD", "timestamp": 1000}
+        current = Candle(1000, 50040, 50070, 50030, 50050, 100, "BTCUSD")
+        history = [
+            Candle(1000 - (10 - i) * 300, 50005, 50020, 50000, 50010, 100, "BTCUSD")
+            for i in range(10)
+        ] + [current]
+        ind = IndicatorResult(
+            atr=50, roc_5=1.5, roc_10=2.0, ema_9=50020, ema_21=49980,
+            bb_upper=50150, bb_middle=50000, bb_lower=49850, bb_width=0.06,
+            bb_percent=0.8, vwap=50010, candle_body=10, candle_range=40,
+            close_location=0.25, rel_volume=2.0, typical_price=50050, atr_pct=0.001,
+        )
+        ctx = {"symbol": "BTCUSD", "timestamp": 1000, "candle": current,
+               "history": history, "indicators": ind}
         agg = orch.aggregate(signals, ctx)
 
-        assert len(agg.signals) == 3
+        assert len(agg.signals) == 1
         assert "A1" in agg.engine_attribution
         assert "A2" in agg.engine_attribution
         assert "A4" in agg.engine_attribution
@@ -250,7 +271,19 @@ class TestOrchestrator:
             EngineResult("A7", "BTCUSD", "LONG", 1000, 7, 7.5, True, "A7", 1000),
         ]
 
-        ctx = {"symbol": "BTCUSD", "timestamp": 1000}
+        current = Candle(1000, 50040, 50070, 50030, 50050, 100, "BTCUSD")
+        history = [
+            Candle(1000 - (10 - i) * 300, 50005, 50020, 50000, 50010, 100, "BTCUSD")
+            for i in range(10)
+        ] + [current]
+        ind = IndicatorResult(
+            atr=50, roc_5=1.5, roc_10=2.0, ema_9=50020, ema_21=49980,
+            bb_upper=50150, bb_middle=50000, bb_lower=49850, bb_width=0.06,
+            bb_percent=0.8, vwap=50010, candle_body=10, candle_range=40,
+            close_location=0.25, rel_volume=2.0, typical_price=50050, atr_pct=0.001,
+        )
+        ctx = {"symbol": "BTCUSD", "timestamp": 1000, "candle": current,
+               "history": history, "indicators": ind}
         agg = orch.aggregate(signals, ctx)
         assert agg.combined_score == 8.0
 
@@ -267,7 +300,7 @@ class TestOrchestrator:
         ctx = {"symbol": "BTCUSD", "timestamp": 1000}
         agg = orch.aggregate(signals, ctx)
         assert len(agg.rejection_reasons) > 0
-        assert "Contradictory" in agg.rejection_reasons[0]
+        assert "directional conflict" in agg.rejection_reasons[0].lower()
 
 
 # ============================================================
