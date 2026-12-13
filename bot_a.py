@@ -50,6 +50,10 @@ state_store = None
 telegram = None
 config = None
 
+# Cached hybrid universe: 60 stable core markets + 40 rotating active markets.
+_UNIVERSE_CACHE = {"refreshed_at": 0, "core": [], "dynamic": [], "catalog_count": 0}
+_UNIVERSE_REFRESH_SECONDS = 1800
+
 
 def handle_sigterm(signum, frame):
     """Handle SIGTERM/SIGINT for graceful shutdown."""
@@ -121,62 +125,119 @@ def run_cycle():
             for symbol in config.DEFAULT_SYMBOLS[:config.MAX_SYMBOLS]
             if str(symbol).strip()
         ))
-        products = await data_feed.fetch_products()
-        if products:
-            live_products = [
-                product for product in products
-                if isinstance(product, dict) and product.get("symbol")
-            ]
-            live_by_symbol = {
-                str(product.get("symbol", "")).upper(): product
-                for product in live_products
-            }
-            configured_live = [
-                symbol for symbol in configured_symbols
-                if symbol in live_by_symbol
-            ]
-            unavailable = [
-                symbol for symbol in configured_symbols
-                if symbol not in live_by_symbol
-            ]
-
-            # Keep the configured watchlist first, then fill remaining slots from
-            # Delta's live perpetual catalog. This makes MAX_SYMBOLS an actual
-            # universe cap rather than a slice of a short hard-coded list.
-            selected = list(configured_live)
-            selected_set = set(selected)
-            for product in live_products:
-                symbol = str(product.get("symbol", "")).strip().upper()
-                if not symbol or symbol in selected_set:
-                    continue
-                selected.append(symbol)
-                selected_set.add(symbol)
-                if len(selected) >= config.MAX_SYMBOLS:
-                    break
-            symbols = selected[:config.MAX_SYMBOLS]
+        import time
+        now = time.time()
+        products = None
+        cache_fresh = (
+            _UNIVERSE_CACHE["core"]
+            and now - _UNIVERSE_CACHE["refreshed_at"] < _UNIVERSE_REFRESH_SECONDS
+        )
+        if cache_fresh:
+            symbols = (_UNIVERSE_CACHE["core"] + _UNIVERSE_CACHE["dynamic"])[:config.MAX_SYMBOLS]
             logger.info(
-                "Delta symbol universe: selected=%d target=%d configured_live=%d "
-                "catalog_live=%d configured_unavailable=%s symbols=%s",
-                len(symbols), config.MAX_SYMBOLS, len(configured_live),
-                len(live_by_symbol), ",".join(unavailable) or "none",
-                ",".join(symbols),
+                "Using cached hybrid universe: core=%d rotating=%d target=%d",
+                len(_UNIVERSE_CACHE["core"]), len(_UNIVERSE_CACHE["dynamic"]), config.MAX_SYMBOLS,
             )
-            if not symbols:
-                logger.error("Delta returned no live perpetual symbols; skipping scan")
-                await data_feed.close()
-                return []
-            if len(symbols) < config.MAX_SYMBOLS:
-                logger.warning(
-                    "Live perpetual catalog has only %d eligible symbols; target is %d",
-                    len(symbols), config.MAX_SYMBOLS,
-                )
         else:
+            products = await data_feed.fetch_products()
+            if products:
+                live_products = [
+                    product for product in products
+                    if isinstance(product, dict) and product.get("symbol")
+                ]
+                live_by_symbol = {
+                    str(product.get("symbol", "")).strip().upper(): product
+                    for product in live_products
+                }
+                configured_live = [
+                    symbol for symbol in configured_symbols
+                    if symbol in live_by_symbol
+                ]
+                unavailable = [
+                    symbol for symbol in configured_symbols
+                    if symbol not in live_by_symbol
+                ]
+
+                def activity_score(product):
+                    # Delta product payloads vary by market; prefer quote turnover,
+                    # then 24h/base volume. Missing metrics retain catalogue order.
+                    for field in ("turnover_24h", "turnover", "quote_volume",
+                                  "volume_24h", "volume", "daily_volume"):
+                        try:
+                            value = float(product.get(field) or 0)
+                            if value > 0:
+                                return value
+                        except (TypeError, ValueError):
+                            continue
+                    return 0.0
+
+                ranked = sorted(
+                    live_products,
+                    key=activity_score,
+                    reverse=True,
+                )
+                ranked_symbols = []
+                seen = set(configured_live)
+                for product in ranked:
+                    symbol = str(product.get("symbol", "")).strip().upper()
+                    if symbol and symbol not in seen:
+                        ranked_symbols.append(symbol)
+                        seen.add(symbol)
+
+                # Core is stable for the refresh window. Configured markets are
+                # retained first; fill to 60 using the most active live contracts.
+                core_target = min(60, config.MAX_SYMBOLS)
+                core = list(configured_live[:core_target])
+                for symbol in ranked_symbols:
+                    if len(core) >= core_target:
+                        break
+                    core.append(symbol)
+
+                # Rotate the next 40 (or remaining capacity) through the rest of
+                # the activity-ranked catalogue every 30 minutes.
+                dynamic_capacity = max(0, config.MAX_SYMBOLS - len(core))
+                remaining = [s for s in ranked_symbols if s not in set(core)]
+                if remaining and dynamic_capacity:
+                    start = (int(now // _UNIVERSE_REFRESH_SECONDS) * dynamic_capacity) % len(remaining)
+                    rotated = remaining[start:] + remaining[:start]
+                    dynamic = rotated[:dynamic_capacity]
+                else:
+                    dynamic = []
+
+                _UNIVERSE_CACHE.update({
+                    "refreshed_at": now,
+                    "core": core,
+                    "dynamic": dynamic,
+                    "catalog_count": len(live_by_symbol),
+                })
+                symbols = (core + dynamic)[:config.MAX_SYMBOLS]
+                logger.info(
+                    "Hybrid Delta universe refreshed: core=%d rotating=%d selected=%d "
+                    "target=%d catalog_live=%d configured_live=%d unavailable=%s",
+                    len(core), len(dynamic), len(symbols), config.MAX_SYMBOLS,
+                    len(live_by_symbol), len(configured_live),
+                    ",".join(unavailable) or "none",
+                )
+            elif _UNIVERSE_CACHE["core"]:
+                symbols = (_UNIVERSE_CACHE["core"] + _UNIVERSE_CACHE["dynamic"])[:config.MAX_SYMBOLS]
+                logger.warning("Delta discovery failed; retaining last known hybrid universe (%d symbols)", len(symbols))
+            else:
+                logger.warning(
+                    "Delta product discovery unavailable; using %d configured symbols "
+                    "as temporary fallback (target=%d)",
+                    len(configured_symbols), config.MAX_SYMBOLS,
+                )
+                symbols = configured_symbols[:config.MAX_SYMBOLS]
+
+        if not symbols:
+            logger.error("Delta returned no usable symbols; skipping scan")
+            await data_feed.close()
+            return []
+        if len(symbols) < config.MAX_SYMBOLS:
             logger.warning(
-                "Delta product discovery unavailable; using %d configured symbols "
-                "as temporary fallback (target=%d)",
-                len(configured_symbols), config.MAX_SYMBOLS,
+                "Live perpetual catalog has only %d selected symbols; target is %d",
+                len(symbols), config.MAX_SYMBOLS,
             )
-            symbols = configured_symbols[:config.MAX_SYMBOLS]
 
         results = await asyncio.gather(*(
             fetch_one(symbol) for symbol in symbols
