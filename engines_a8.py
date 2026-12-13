@@ -47,7 +47,13 @@ class EngineA8:
                     if prev_day_start_ts <= c.timestamp < prev_day_end_ts
                 ]
 
-                if not day_candles:
+                # A partial day can materially understate the daily range.
+                # Require near-complete 5m coverage before using it as a baseline.
+                if len(day_candles) < 274:
+                    logger.debug(
+                        "A8: Incomplete historical UTC day %s (%d/288 candles)",
+                        prev_day_start.date(), len(day_candles)
+                    )
                     continue
 
                 day_high = max(c.high for c in day_candles)
@@ -65,8 +71,11 @@ class EngineA8:
         try:
             hist_ranges = self._get_daily_ranges(all_candles, candle.timestamp)
 
-            if not hist_ranges or len(hist_ranges) < 5:
-                logger.debug("A8: Insufficient historical ranges (%d)", len(hist_ranges))
+            if len(hist_ranges) < self.compare_last:
+                logger.debug(
+                    "A8: Insufficient complete daily ranges (%d/%d); refusing partial baseline",
+                    len(hist_ranges), self.compare_last
+                )
                 return None
 
             target_utc = datetime.fromtimestamp(candle.timestamp, tz=timezone.utc)
