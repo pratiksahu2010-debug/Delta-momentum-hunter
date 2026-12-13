@@ -118,24 +118,10 @@ def run_cycle():
                     candles = await data_feed.fetch_candle_history(
                         symbol, config.PRIMARY_TIMEFRAME, start_time, end_time
                     )
-                    # Daily bars are fetched separately: the 5m endpoint window is
-                    # capped at 2,000 candles and cannot supply A3's prior week or
-                    # A8's 20-day completed-range baseline.
-                    daily_candles = []
-                    if config.PRIMARY_TIMEFRAME == "5m":
-                        from datetime import datetime, timezone, timedelta
-                        current_day_start = datetime.now(timezone.utc).replace(
-                            hour=0, minute=0, second=0, microsecond=0
-                        )
-                        daily_end = int(current_day_start.timestamp()) - 1
-                        daily_start = daily_end - (int(config.A8_COMPARE_LAST) + 5) * 86400
-                        daily_candles = await data_feed.fetch_candle_history(
-                            symbol, "1d", daily_start, daily_end
-                        )
-                    return symbol, candles, daily_candles
+                    return symbol, candles
                 except Exception:
                     logger.exception("Candle fetch failed for %s", symbol)
-                    return symbol, [], []
+                    return symbol, []
 
         configured_symbols = list(dict.fromkeys(
             str(symbol).strip().upper()
@@ -150,10 +136,11 @@ def run_cycle():
             and now - _UNIVERSE_CACHE["refreshed_at"] < _UNIVERSE_REFRESH_SECONDS
         )
         if cache_fresh:
-            symbols = (_UNIVERSE_CACHE["core"] + _UNIVERSE_CACHE["dynamic"])[:config.MAX_SYMBOLS]
+            candidate_target = min(config.MAX_SYMBOLS * 2, 200)
+            symbols = (_UNIVERSE_CACHE["core"] + _UNIVERSE_CACHE["dynamic"])[:candidate_target]
             logger.info(
-                "Using cached hybrid universe: core=%d rotating=%d target=%d",
-                len(_UNIVERSE_CACHE["core"]), len(_UNIVERSE_CACHE["dynamic"]), config.MAX_SYMBOLS,
+                "Using cached activity-ranked candidate pool: core=%d reserve=%d candidates=%d target_active=%d",
+                len(_UNIVERSE_CACHE["core"]), len(_UNIVERSE_CACHE["dynamic"]), len(symbols), config.MAX_SYMBOLS,
             )
         else:
             products = await data_feed.fetch_products()
@@ -223,16 +210,12 @@ def run_cycle():
                 core_target = min(60, config.MAX_SYMBOLS)
                 core = ranked_symbols[:core_target]
 
-                # Rotate the next 40 (or remaining capacity) through the rest of
-                # the activity-ranked catalogue every 30 minutes.
-                dynamic_capacity = max(0, config.MAX_SYMBOLS - len(core))
+                # Keep an activity-ranked reserve pool so inactive/flat markets
+                # can be replaced by the next live candidates after candle checks.
+                candidate_target = min(config.MAX_SYMBOLS * 2, 200)
+                dynamic_capacity = max(0, candidate_target - len(core))
                 remaining = ranked_symbols[len(core):]
-                if remaining and dynamic_capacity:
-                    start = (int(now // _UNIVERSE_REFRESH_SECONDS) * dynamic_capacity) % len(remaining)
-                    rotated = remaining[start:] + remaining[:start]
-                    dynamic = rotated[:dynamic_capacity]
-                else:
-                    dynamic = []
+                dynamic = remaining[:dynamic_capacity] if dynamic_capacity else []
 
                 _UNIVERSE_CACHE.update({
                     "refreshed_at": now,
@@ -240,7 +223,7 @@ def run_cycle():
                     "dynamic": dynamic,
                     "catalog_count": len(live_by_symbol),
                 })
-                symbols = (core + dynamic)[:config.MAX_SYMBOLS]
+                symbols = (core + dynamic)[:min(config.MAX_SYMBOLS * 2, 200)]
                 ticker_coverage = sum(
                     1 for product in live_products
                     if activity_score(product) > 0
@@ -258,7 +241,7 @@ def run_cycle():
                     ",".join(unavailable) or "none",
                 )
             elif _UNIVERSE_CACHE["core"]:
-                symbols = (_UNIVERSE_CACHE["core"] + _UNIVERSE_CACHE["dynamic"])[:config.MAX_SYMBOLS]
+                symbols = (_UNIVERSE_CACHE["core"] + _UNIVERSE_CACHE["dynamic"])[:min(config.MAX_SYMBOLS * 2, 200)]
                 logger.warning("Delta discovery failed; retaining last known hybrid universe (%d symbols)", len(symbols))
             else:
                 logger.warning(
@@ -274,27 +257,85 @@ def run_cycle():
             return []
         if len(symbols) < config.MAX_SYMBOLS:
             logger.warning(
-                "Live perpetual catalog has only %d selected symbols; target is %d",
+                "Live perpetual catalog has only %d candidates; active scan target is %d",
                 len(symbols), config.MAX_SYMBOLS,
             )
 
-        results = await asyncio.gather(*(
-            fetch_one(symbol) for symbol in symbols
-        ))
-        await data_feed.close()
-        return results
+        return await asyncio.gather(*(fetch_one(symbol) for symbol in symbols))
+
+    async def fetch_daily_histories(active_symbols):
+        import asyncio
+        from datetime import datetime, timezone
+        semaphore = asyncio.Semaphore(8)
+        current_day_start = datetime.now(timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        daily_end = int(current_day_start.timestamp()) - 1
+        daily_start = daily_end - (int(config.A8_COMPARE_LAST) + 5) * 86400
+
+        async def fetch_daily(symbol):
+            async with semaphore:
+                try:
+                    return symbol, await data_feed.fetch_candle_history(
+                        symbol, "1d", daily_start, daily_end
+                    )
+                except Exception:
+                    logger.exception("Daily history fetch failed for %s", symbol)
+                    return symbol, []
+
+        return dict(await asyncio.gather(*(fetch_daily(symbol) for symbol in active_symbols)))
 
     try:
         import asyncio
-        histories = asyncio.run(fetch_histories())
+        candidate_histories = asyncio.run(fetch_histories())
+        # Select from a turnover-ranked reserve using actual latest 5m candle activity.
+        # Flat prints remain valid data, but cannot be a current directional entry.
+        histories = []
+        candidate_flat_count = 0
+        candidate_stale_count = 0
+        flat_candidate_diagnostics = []
+        for symbol, history in candidate_histories:
+            history.sort(key=lambda item: item.timestamp)
+            if not history or len(history) < indicators.min_warmup:
+                continue
+            latest = history[-1]
+            if not latest.is_fresh or not IndicatorSuite.validate_candle(latest):
+                candidate_stale_count += 1
+                continue
+            if latest.range <= 0:
+                candidate_flat_count += 1
+                if len(flat_candidate_diagnostics) < 20:
+                    trailing_flat = 0
+                    for prior in reversed(history):
+                        if prior.range > 0:
+                            break
+                        trailing_flat += 1
+                    flat_candidate_diagnostics.append(
+                        f"{symbol}(vol={latest.volume:g},flat_run={trailing_flat})"
+                    )
+                continue
+            histories.append((symbol, history))
+            if len(histories) >= config.MAX_SYMBOLS:
+                break
+
+        logger.info(
+            "Active universe filter: candidates=%d active_selected=%d target=%d "
+            "flat_latest=%d stale_or_invalid=%d",
+            len(candidate_histories), len(histories), config.MAX_SYMBOLS,
+            candidate_flat_count, candidate_stale_count,
+        )
+        if flat_candidate_diagnostics:
+            logger.info("Flat candidate samples: %s", ";".join(flat_candidate_diagnostics))
+        daily_histories = asyncio.run(fetch_daily_histories([symbol for symbol, _ in histories]))
         evaluated = 0
         empty_history = 0
         insufficient_history = 0
         stale_or_invalid = 0
-        no_movement = 0
+        no_movement = candidate_flat_count
         flat_candle_diagnostics = []
-        for symbol, history, daily_history in histories:
+        for symbol, history in histories:
             history.sort(key=lambda item: item.timestamp)
+            daily_history = daily_histories.get(symbol, [])
             daily_history.sort(key=lambda item: item.timestamp)
             if not history:
                 empty_history += 1
@@ -379,13 +420,15 @@ def run_cycle():
                         state_store.queue_unsent(signal_item, event_key=event_key)
             evaluated += 1
         logger.info(
-            "Cycle complete: evaluated=%d/%d empty=%d insufficient_warmup=%d stale_or_invalid=%d no_movement=%d",
-            evaluated, len(histories), empty_history, insufficient_history, stale_or_invalid, no_movement,
+            "Cycle complete: evaluated=%d/%d active_selected=%d candidates=%d empty=%d "
+            "insufficient_warmup=%d stale_or_invalid=%d flat_candidates=%d",
+            evaluated, config.MAX_SYMBOLS, len(histories), len(candidate_histories),
+            empty_history, insufficient_history, stale_or_invalid, no_movement,
         )
         if flat_candle_diagnostics:
             logger.info(
-                "Flat-candle diagnostics (%d): %s",
-                len(flat_candle_diagnostics), ";".join(flat_candle_diagnostics),
+                "Flat-candidate diagnostics (%d): %s",
+                len(flat_candidate_diagnostics), ";".join(flat_candidate_diagnostics),
             )
         # Durable Neon outbox survives Render restarts; local queue is a fast fallback.
         state_store.process_unsent_queue(telegram)
