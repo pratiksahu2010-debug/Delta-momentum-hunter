@@ -574,10 +574,77 @@ class StateStore:
             raise
 
     def get_stats(self) -> Dict[str, Any]:
-        """Fetch per-engine statistics from Neon."""
-        # LIGHTWEIGHT stats per main requirements
-        # Used for /stats page
-        return {}
+        """Return today's UTC feedback/training summary and per-engine evidence.
+
+        Feedback is user-labelled entry quality, not a substitute for measured
+        forward-price outcomes. Timing guidance is withheld until sample size
+        is sufficient; no thresholds or indicator rules are changed here.
+        """
+        if not self.neon_url:
+            return {"status": "unavailable", "reason": "Neon is not configured"}
+        try:
+            with closing(psycopg2.connect(self.neon_url)) as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        """SELECT
+                             COUNT(*) AS signals_today,
+                             COUNT(*) FILTER (WHERE feedback IS NOT NULL) AS feedback_count,
+                             COUNT(*) FILTER (WHERE feedback='good_entry') AS good_entry,
+                             COUNT(*) FILTER (WHERE feedback='too_early') AS too_early,
+                             COUNT(*) FILTER (WHERE feedback='too_late') AS too_late,
+                             COUNT(*) FILTER (WHERE feedback='bad_signal') AS bad_signal
+                           FROM signals
+                           WHERE created_at >=
+                             (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')"""
+                    )
+                    summary_row = cursor.fetchone()
+                    cursor.execute(
+                        """SELECT trim(engine_name_part) AS engine,
+                                  COUNT(*) AS reviewed,
+                                  COUNT(*) FILTER (WHERE feedback='good_entry') AS good_entry,
+                                  COUNT(*) FILTER (WHERE feedback='too_early') AS too_early,
+                                  COUNT(*) FILTER (WHERE feedback='too_late') AS too_late,
+                                  COUNT(*) FILTER (WHERE feedback='bad_signal') AS bad_signal
+                           FROM signals
+                           CROSS JOIN LATERAL regexp_split_to_table(engine_name, E'\\\\+') AS engine_name_part
+                           WHERE created_at >=
+                             (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+                             AND feedback IS NOT NULL
+                           GROUP BY trim(engine_name_part)
+                           ORDER BY reviewed DESC, engine ASC"""
+                    )
+                    engine_rows = cursor.fetchall()
+            keys = ("signals_today", "feedback_count", "good_entry", "too_early", "too_late", "bad_signal")
+            summary = {key: int(value or 0) for key, value in zip(keys, summary_row)}
+            samples = summary["feedback_count"]
+            timing_delta = summary["too_late"] - summary["too_early"]
+            if samples < 20:
+                timing_guidance = "collect_more_feedback"
+            elif timing_delta >= max(3, int(samples * 0.15)):
+                timing_guidance = "entry_too_late_review_earlier_confirmation"
+            elif timing_delta <= -max(3, int(samples * 0.15)):
+                timing_guidance = "entry_too_early_review_confirmation"
+            else:
+                timing_guidance = "timing_feedback_balanced"
+            return {
+                "date_utc": datetime.now(timezone.utc).date().isoformat(),
+                "summary": summary,
+                "timing_guidance": timing_guidance,
+                "timing_adjustment_applied": False,
+                "minimum_feedback_for_guidance": 20,
+                "per_engine": [
+                    {
+                        "engine": row[0], "reviewed": int(row[1] or 0),
+                        "good_entry": int(row[2] or 0), "too_early": int(row[3] or 0),
+                        "too_late": int(row[4] or 0), "bad_signal": int(row[5] or 0),
+                    }
+                    for row in engine_rows
+                ],
+                "note": "Feedback-based entry timing review only; no indicator thresholds are modified.",
+            }
+        except Exception as e:
+            logger.exception("Daily training report query failed")
+            return {"status": "error", "reason": str(e)}
 
 
 # --- Factory ---
