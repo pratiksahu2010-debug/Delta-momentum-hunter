@@ -644,6 +644,25 @@ class StateStore:
             logger.exception("Batch objective signal outcome update failed")
             return 0
 
+    def get_open_risk_symbols(self) -> List[str]:
+        """Return symbols with unresolved SL/TP plans so rotation cannot starve tracking."""
+        if not self.neon_url:
+            return []
+        try:
+            with closing(psycopg2.connect(self.neon_url)) as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        """SELECT DISTINCT symbol FROM signals
+                           WHERE created_at >= now() - interval '7 days'
+                             AND indicators ? 'risk_sl'
+                             AND COALESCE((indicators->>'risk_terminal')::boolean, FALSE)=FALSE
+                           ORDER BY symbol"""
+                    )
+                    return [str(row[0]) for row in cursor.fetchall()]
+        except Exception:
+            logger.exception("Could not load open risk-tracker symbols")
+            return []
+
     def update_risk_tracker_batch(self, history_by_symbol: Dict[str, List[Any]]) -> int:
         """Resolve structural SL/TP events from forward 5m candles, conservatively."""
         if not self.neon_url or not history_by_symbol:
