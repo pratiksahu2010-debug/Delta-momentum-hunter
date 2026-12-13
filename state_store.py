@@ -280,7 +280,10 @@ class StateStore:
                                    attempts=attempts + CASE WHEN %s='retry' THEN 1 ELSE 0 END,
                                    updated_at=CURRENT_TIMESTAMP WHERE event_key=%s""",
                                 (status, status, event_key))
-                return
+                            if cursor.rowcount > 0:
+                                return
+                # If the reservation fell back to SQLite during a Neon outage,
+                # Neon may be reachable again but have no matching event row.
             except Exception as exc:
                 logger.error("Neon notification status update failed: %s", exc)
         try:
@@ -404,13 +407,26 @@ class StateStore:
         if not self.neon_url:
             return
         try:
+            # Reserve retry rows atomically so overlapping Render instances
+            # cannot send the same queued Telegram alert concurrently.
             with closing(psycopg2.connect(self.neon_url)) as conn:
-                with conn.cursor() as cursor:
-                    cursor.execute(
-                        """SELECT event_key, payload FROM notification_events
-                           WHERE status='retry' ORDER BY updated_at ASC LIMIT %s""",
-                        (int(limit),))
-                    rows = cursor.fetchall()
+                with conn:
+                    with conn.cursor() as cursor:
+                        cursor.execute(
+                            """WITH retry_batch AS (
+                                   SELECT event_key FROM notification_events
+                                   WHERE status='retry'
+                                   ORDER BY updated_at ASC
+                                   FOR UPDATE SKIP LOCKED
+                                   LIMIT %s
+                               )
+                               UPDATE notification_events AS event
+                               SET status='reserved', updated_at=CURRENT_TIMESTAMP
+                               FROM retry_batch
+                               WHERE event.event_key=retry_batch.event_key
+                               RETURNING event.event_key, event.payload""",
+                            (int(limit),))
+                        rows = cursor.fetchall()
             for event_key, payload in rows:
                 try:
                     signal_data = payload if isinstance(payload, dict) else json.loads(payload)
