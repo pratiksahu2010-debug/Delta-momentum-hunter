@@ -81,7 +81,10 @@ class EngineA7:
             else:
                 return None
 
-            recent_candles = all_candles[-5:]
+            target_day = datetime.fromtimestamp(candle.timestamp, tz=timezone.utc).date()
+            recent_candles = [bar for bar in all_candles if datetime.fromtimestamp(bar.timestamp, tz=timezone.utc).date() == target_day][-5:]
+            if len(recent_candles) < 5:
+                return None
             same_side_count = sum(1 for c in recent_candles
                                   if (c.close > day_open and direction == "LONG") or
                                      (c.close < day_open and direction == "SHORT"))
@@ -92,13 +95,17 @@ class EngineA7:
                 return None
 
             ema_confirm = True
-            if self.use_ema9 and not np.isnan(indicators.ema_9):
+            if self.use_ema9:
+                if not np.isfinite(indicators.ema_9):
+                    return None
                 if direction == "LONG" and candle.close < indicators.ema_9:
                     ema_confirm = False
                 elif direction == "SHORT" and candle.close > indicators.ema_9:
                     ema_confirm = False
 
-            if self.use_ema21 and not np.isnan(indicators.ema_21):
+            if self.use_ema21:
+                if not np.isfinite(indicators.ema_21):
+                    return None
                 if direction == "LONG" and candle.close < indicators.ema_21:
                     ema_confirm = False
                 elif direction == "SHORT" and candle.close > indicators.ema_21:
