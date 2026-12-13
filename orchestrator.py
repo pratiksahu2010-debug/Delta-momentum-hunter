@@ -233,9 +233,18 @@ class Orchestrator:
                 "entry_price": float(ctx["candle"].close),
                 "entry_high": float(ctx["candle"].high),
                 "entry_low": float(ctx["candle"].low),
-                "entry_atr": float(ctx["indicators"].atr),
-                "entry_vwap": float(ctx["indicators"].vwap),
-                "entry_close_location": float(ctx["indicators"].close_location),
+                "entry_atr": (
+                    float(ctx["indicators"].atr)
+                    if math.isfinite(float(ctx["indicators"].atr)) else None
+                ),
+                "entry_vwap": (
+                    float(ctx["indicators"].vwap)
+                    if math.isfinite(float(ctx["indicators"].vwap)) else None
+                ),
+                "entry_close_location": (
+                    float(ctx["indicators"].close_location)
+                    if math.isfinite(float(ctx["indicators"].close_location)) else None
+                ),
                 "entry_candle_time": int(ctx["candle"].timestamp),
                 "entry_direction": direction,
                 "timeframe": "5m",
