@@ -26,7 +26,7 @@ class Candle:
 
     def __init__(self, timestamp: int, open_: float, high: float, low: float,
                  close: float, volume: float, symbol: str):
-        self.timestamp = timestamp  # Unix epoch seconds (UTC, completed candle)
+        self.timestamp = timestamp  # Unix epoch seconds (UTC, candle open time)
         self.open = open_
         self.high = high
         self.low = low
@@ -44,8 +44,14 @@ class Candle:
 
     @property
     def age_seconds(self) -> int:
-        """How old this candle is from completion time to now."""
-        return int(time.time()) - self.timestamp
+        """Seconds elapsed since this candle's scheduled close time."""
+        duration_by_timeframe = {
+            "1m": 60, "3m": 180, "5m": 300, "15m": 900,
+            "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400,
+            "6h": 21600, "12h": 43200, "1d": 86400, "1w": 604800,
+        }
+        completed_at = self.timestamp + duration_by_timeframe.get(self.timeframe, 300)
+        return int(time.time()) - completed_at
 
     @property
     def is_fresh(self) -> bool:
