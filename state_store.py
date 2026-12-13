@@ -16,6 +16,7 @@ from psycopg2.extras import execute_values
 import logging
 import json
 import time
+import hashlib
 from typing import Any, List, Optional, Tuple, Dict
 from datetime import datetime, timezone
 from contextlib import closing
@@ -89,6 +90,14 @@ class StateStore:
                     PRIMARY KEY (symbol, timestamp)
                 )
             """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS notification_events (
+                    event_key TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+            """)
             conn.commit()
             conn.close()
         except Exception as e:
@@ -116,6 +125,27 @@ class StateStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_signals_symbol ON signals(symbol);
                 CREATE INDEX IF NOT EXISTS idx_signals_engine ON signals(engine_name);
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS notification_events (
+                    event_key TEXT PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    direction TEXT NOT NULL CHECK (direction IN ('LONG','SHORT')),
+                    candle_time BIGINT NOT NULL,
+                    setup_fingerprint TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'reserved'
+                        CHECK (status IN ('reserved','retry','delivered')),
+                    score REAL,
+                    payload JSONB NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_notification_events_retry
+                ON notification_events(status, updated_at)
             """)
             conn.commit()
             conn.close()
@@ -162,6 +192,79 @@ class StateStore:
             self.dedup_cache[key] = True
         except Exception as e:
             logger.error("Deduplication mark error: %s", e)
+
+
+    # --- Durable notification idempotency and delivery state ---
+
+    @staticmethod
+    def notification_identity(signal: Any, timeframe: str = "5m") -> Tuple[str, str]:
+        """Identity is one direction per symbol/timeframe/completed candle, not per engine."""
+        identity = "|".join((str(signal.symbol).upper(), str(timeframe).lower(),
+                             str(signal.direction).upper(), str(int(signal.candle_time))))
+        event_key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        fingerprint = hashlib.sha256("|".join((str(signal.symbol).upper(),
+            str(timeframe).lower(), str(signal.direction).upper())).encode("utf-8")).hexdigest()
+        return event_key, fingerprint
+
+    def claim_notification(self, signal: Any, timeframe: str = "5m") -> Optional[str]:
+        """Atomically reserve a notification; return None for an already-seen candle event."""
+        event_key, fingerprint = self.notification_identity(signal, timeframe)
+        payload = {"symbol": signal.symbol, "engine_name": signal.engine_name,
+            "direction": signal.direction, "candle_time": int(signal.candle_time),
+            "score": float(signal.score), "threshold": float(signal.threshold),
+            "details": str(signal.details), "timeframe": timeframe, "event_key": event_key}
+        encoded = json.dumps(payload, default=str)
+        if self.neon_url:
+            try:
+                with closing(psycopg2.connect(self.neon_url)) as conn:
+                    with conn:
+                        with conn.cursor() as cursor:
+                            cursor.execute(
+                                """INSERT INTO notification_events
+                                   (event_key,symbol,timeframe,direction,candle_time,
+                                    setup_fingerprint,status,score,payload)
+                                   VALUES (%s,%s,%s,%s,%s,%s,'reserved',%s,%s)
+                                   ON CONFLICT (event_key) DO NOTHING RETURNING event_key""",
+                                (event_key, signal.symbol, timeframe, signal.direction,
+                                 int(signal.candle_time), fingerprint, float(signal.score), encoded))
+                            if cursor.fetchone() is None:
+                                return None
+                return event_key
+            except Exception as exc:
+                logger.error("Neon notification reservation failed; using local fallback: %s", exc)
+        try:
+            with closing(sqlite3.connect(self.sqlite_path)) as conn:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO notification_events(event_key,status,payload_json,updated_at) VALUES(?,?,?,?)",
+                    (event_key, "reserved", encoded, int(time.time())))
+                return event_key if cur.rowcount == 1 else None
+        except Exception:
+            logger.exception("Local notification reservation failed")
+            return None
+
+    def set_notification_status(self, event_key: str, status: str) -> None:
+        """Track delivery; a failed send remains retryable, never falsely delivered."""
+        if status not in ("reserved", "retry", "delivered"):
+            raise ValueError("Invalid notification status")
+        if self.neon_url:
+            try:
+                with closing(psycopg2.connect(self.neon_url)) as conn:
+                    with conn:
+                        with conn.cursor() as cursor:
+                            cursor.execute(
+                                """UPDATE notification_events SET status=%s,
+                                   attempts=attempts + CASE WHEN %s='retry' THEN 1 ELSE 0 END,
+                                   updated_at=CURRENT_TIMESTAMP WHERE event_key=%s""",
+                                (status, status, event_key))
+                return
+            except Exception as exc:
+                logger.error("Neon notification status update failed: %s", exc)
+        try:
+            with closing(sqlite3.connect(self.sqlite_path)) as conn:
+                conn.execute("UPDATE notification_events SET status=?,updated_at=? WHERE event_key=?",
+                             (status, int(time.time()), event_key))
+        except Exception:
+            logger.exception("Local notification status update failed")
 
     # --- Signal Storage (Neon) ---
 
