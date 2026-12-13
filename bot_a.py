@@ -386,6 +386,8 @@ def run_cycle():
                     candle.volume, candle.timestamp,
                 )
                 continue
+            # Update objective forward outcomes before skipping inactive latest prints.
+            state_store.update_signal_outcomes(symbol, history)
             if candle.range <= 0 and candle.volume <= 0:
                 no_movement += 1
                 trailing_flat = 0
