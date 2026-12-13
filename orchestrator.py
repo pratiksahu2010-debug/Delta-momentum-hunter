@@ -229,6 +229,17 @@ class Orchestrator:
             details=("Independent-family evidence: " + ", ".join(sorted(family_scores))
                      + ". " + entry_text + ". " + " | ".join(detail_parts)),
             timestamp=representative.timestamp,
+            indicators_ctx={
+                "entry_price": float(ctx["candle"].close),
+                "entry_high": float(ctx["candle"].high),
+                "entry_low": float(ctx["candle"].low),
+                "entry_atr": float(ctx["indicators"].atr),
+                "entry_vwap": float(ctx["indicators"].vwap),
+                "entry_close_location": float(ctx["indicators"].close_location),
+                "entry_candle_time": int(ctx["candle"].timestamp),
+                "entry_direction": direction,
+                "timeframe": "5m",
+            },
         )
         agg.signals = [consolidated]
         agg.combined_score = combined_score
