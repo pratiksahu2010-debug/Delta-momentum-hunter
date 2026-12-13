@@ -17,8 +17,8 @@ The engine suite fails closed for any unknown group and verifies the instantiate
 - Primary timeframe: completed **5-minute** candles; no partial-candle evaluation.
 - Dynamic live perpetual-futures catalogue; scan target is configured by `DELTA_MAX_SYMBOLS` (default 100).
 - Each engine is evaluated independently; one engine exception is logged and does not stop its siblings.
-- Qualified engine results are consolidated within that bot into a directional alert with engine attribution and structural entry/SL/TP levels.
-- Exact event idempotency is namespaced by `BOT_ID`, so the two services can safely share the same Neon database without one bot reserving the other's event key.
+- Qualified engine results are consolidated within that bot into a directional alert with engine attribution and structural entry/SL/TP levels. The current orchestrator can still reject a group-level alert for opposing-direction conflict, an invalid structural risk plan, or an extreme late-entry condition; these are second-stage safety gates, not engine thresholds, and must be monitored in logs.
+- Exact event idempotency is namespaced by `BOT_ID`, so the two services can safely share the same Neon database without one bot reserving the other's event key. Startup fails closed if Neon, Telegram, HMAC, feedback URL or stats credentials are missing or invalid.
 - No rolling same-setup cooldown is applied by notification reservation. Repeated delivery prevention is based on the exact bot, symbol, timeframe, direction and candle timestamp.
 - Telegram is send-only. No getUpdates polling and no webhook setup/deletion.
 - `GET /ping` and `HEAD /ping` return an empty HTTP 204. `GET /health` exposes worker status, selected group and last-cycle age.
