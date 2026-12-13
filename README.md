@@ -139,3 +139,12 @@ Review sample size, net expectancy, profit factor, maximum drawdown, direction
 split, symbol split and engine-attribution groups. Treat results as exploratory
 until walk-forward and out-of-sample periods have been checked. The replay does
 not place orders and does not prove future profitability.
+
+
+### Run group comparison in GitHub Actions
+
+A manual workflow is available at **Actions → Historical engine-group backtest → Run workflow**.
+Select branch `fix/engine-p0-p1`, choose the same lookback and symbols, then run once
+for `momentum` and once for `breakout`. Download each run's `delta-backtest-...`
+artifact and compare the reports on the same dates and symbols. The workflow is
+manual and does not run on every push.
