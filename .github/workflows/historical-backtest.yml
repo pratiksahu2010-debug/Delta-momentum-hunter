@@ -1,0 +1,53 @@
+name: Historical engine-group backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Historical lookback days"
+        required: true
+        default: "30"
+        type: string
+      symbols:
+        description: "Comma-separated Delta symbols"
+        required: true
+        default: "BTCUSD,ETHUSD,SOLUSD"
+        type: string
+      group:
+        description: "Engine group to replay"
+        required: true
+        default: "momentum"
+        type: choice
+        options:
+          - momentum
+          - breakout
+          - all
+
+jobs:
+  historical-backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run historical replay
+        run: |
+          python run_backtest.py \
+            --days "${{ inputs.days }}" \
+            --symbols "${{ inputs.symbols }}" \
+            --group "${{ inputs.group }}" \
+            --output backtest-results
+      - name: Upload backtest report
+        uses: actions/upload-artifact@v4
+        with:
+          name: delta-backtest-${{ inputs.group }}-${{ inputs.days }}d
+          path: backtest-results/
+          if-no-files-found: error
+          retention-days: 14
