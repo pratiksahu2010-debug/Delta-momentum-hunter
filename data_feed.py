@@ -56,7 +56,8 @@ class Candle:
     @property
     def is_fresh(self) -> bool:
         """A candle is 'fresh' if completed within the last evaluation cycle."""
-        return self.age_seconds < 600  # 10 minutes
+        age = self.age_seconds
+        return 0 <= age < 600  # reject future-dated and older-than-10m candles
 
 
 class FeedStatus:
