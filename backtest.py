@@ -82,26 +82,44 @@ class BacktestEngine:
         async def maybe_await(value):
             return await value if inspect.isawaitable(value) else value
 
+        async def fetch_chunked(interval: str, start: int, finish: int):
+            seconds = {"5m": 300, "1d": 86400}[interval]
+            chunk_span = seconds * 1000
+            cursor = (int(start) // seconds) * seconds
+            finish = (int(finish) // seconds) * seconds
+            collected = []
+            while cursor <= finish:
+                chunk_end = min(finish, cursor + chunk_span - seconds)
+                rows = await maybe_await(
+                    self.data_feed.fetch_candle_history(
+                        symbol, interval, cursor, chunk_end
+                    )
+                )
+                collected.extend(rows or [])
+                cursor = chunk_end + seconds
+            return collected
+
         try:
-            five = await maybe_await(
-                self.data_feed.fetch_candle_history(symbol, "5m", five_start, end)
+            five, daily = await asyncio.gather(
+                fetch_chunked("5m", five_start, end),
+                fetch_chunked("1d", daily_start, end),
             )
-            daily = await maybe_await(
-                self.data_feed.fetch_candle_history(symbol, "1d", daily_start, end)
-            )
-            return list(five or []), list(daily or [])
+            return five, daily
         finally:
             close = getattr(self.data_feed, "close", None)
             if close is not None:
                 await maybe_await(close())
 
     @staticmethod
-    def _normalize_candles(rows, symbol: str, start: int, end: int) -> List[Candle]:
+    def _normalize_candles(rows, symbol: str, start: int, end: int,
+                           interval: str) -> List[Candle]:
+        seconds = {"5m": 300, "1d": 86400}[interval]
         deduped = {}
         for bar in rows or []:
             if (
                 isinstance(bar, Candle)
-                and int(start) <= int(bar.timestamp) <= int(end)
+                and int(start) <= int(bar.timestamp)
+                and int(bar.timestamp) + seconds <= int(end)
                 and IndicatorSuite.validate_candle(bar)
             ):
                 deduped[int(bar.timestamp)] = bar
@@ -150,8 +168,8 @@ class BacktestEngine:
         five_rows, daily_rows = self._await(
             self._fetch_pair_async(symbol, warmup_start, daily_start, end_time)
         )
-        candles = self._normalize_candles(five_rows, symbol, warmup_start, end_time)
-        daily = self._normalize_candles(daily_rows, symbol, daily_start, end_time)
+        candles = self._normalize_candles(five_rows, symbol, warmup_start, end_time, "5m")
+        daily = self._normalize_candles(daily_rows, symbol, daily_start, end_time, "1d")
         if len(candles) < self.config.min_warmup_candles + 2:
             logger.warning("Insufficient 5m history for %s: %d candles", symbol, len(candles))
             return []
