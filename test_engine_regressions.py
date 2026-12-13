@@ -213,3 +213,30 @@ def test_backtest_metrics_compound_equity_and_split_direction():
     assert metrics["direction_metrics"]["LONG"]["trades"] == 1
     assert metrics["direction_metrics"]["SHORT"]["trades"] == 1
     assert metrics["max_drawdown_pct"] > 0
+
+
+
+def test_backtest_fetches_both_resolutions_in_one_async_session():
+    class FakeFeed:
+        def __init__(self):
+            self.calls = []
+            self.closed = False
+
+        async def fetch_candle_history(self, symbol, interval, start, end):
+            self.calls.append(interval)
+            return [candle(start, 100, 101, 99, 100)]
+
+        async def close(self):
+            self.closed = True
+
+    cfg = Config()
+    feed = FakeFeed()
+    backtester = BacktestEngine(
+        BacktestConfig(), feed, EngineSuite(cfg), IndicatorSuite(cfg)
+    )
+    five, daily = backtester._await(
+        backtester._fetch_pair_async("BTCUSD", 300, 86400, 172800)
+    )
+    assert len(five) == 1 and len(daily) == 1
+    assert feed.calls == ["5m", "1d"]
+    assert feed.closed
