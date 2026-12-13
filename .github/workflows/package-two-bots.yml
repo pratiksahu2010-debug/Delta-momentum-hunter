@@ -26,7 +26,7 @@ jobs:
       - name: Create ZIP
         run: |
           mkdir -p dist
-          zip -qr dist/delta-two-independent-bots.zip bots/momentum bots/breakout bots/README.md
+          zip -qr dist/delta-two-independent-bots.zip bots/momentum bots/breakout bots/README.md -x '*/.pytest_cache/*' '*/__pycache__/*' '*/.pytest_cache' '*/__pycache__'
       - uses: actions/upload-artifact@v4
         with:
           name: delta-two-independent-bots
