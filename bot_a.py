@@ -167,47 +167,52 @@ def run_cycle():
                 ]
 
                 def activity_score(product):
-                    # Rank from Delta's rolling 24h ticker turnover (USD), then
-                    # fall back to volume fields if the ticker is incomplete.
+                    # Delta's current ticker schema exposes 24h USD turnover as
+                    # turnover_usd. Prefer it over contract volume or raw turnover.
                     symbol = str(product.get("symbol", "")).strip().upper()
                     ticker = ticker_by_symbol.get(symbol, {})
-                    for source in (ticker, product):
-                        for field in ("turnover", "turnover_24h", "quote_volume",
-                                      "volume_24h", "volume", "daily_volume"):
-                            try:
-                                value = float(source.get(field) or 0)
-                                if value > 0:
-                                    return value
-                            except (TypeError, ValueError):
-                                continue
+                    for field in ("turnover_usd", "turnover", "turnover_24h",
+                                  "quote_volume", "volume_24h", "volume", "daily_volume"):
+                        try:
+                            value = float(ticker.get(field) or 0)
+                            if value > 0:
+                                return value
+                        except (TypeError, ValueError):
+                            continue
+                    # Product metadata is only a last-resort ranking signal.
+                    for field in ("turnover_usd", "turnover", "volume_24h", "volume"):
+                        try:
+                            value = float(product.get(field) or 0)
+                            if value > 0:
+                                return value
+                        except (TypeError, ValueError):
+                            continue
                     return 0.0
 
+                configured_set = set(configured_live)
                 ranked = sorted(
                     live_products,
-                    key=activity_score,
+                    key=lambda product: (
+                        activity_score(product),
+                        str(product.get("symbol", "")).strip().upper() in configured_set,
+                    ),
                     reverse=True,
                 )
-                ranked_symbols = []
-                seen = set(configured_live)
-                for product in ranked:
-                    symbol = str(product.get("symbol", "")).strip().upper()
-                    if symbol and symbol not in seen:
-                        ranked_symbols.append(symbol)
-                        seen.add(symbol)
+                ranked_symbols = [
+                    str(product.get("symbol", "")).strip().upper()
+                    for product in ranked
+                    if str(product.get("symbol", "")).strip()
+                ]
 
-                # Core is stable for the refresh window. Configured markets are
-                # retained first; fill to 60 using the most active live contracts.
+                # Core now means the 60 most active live perpetuals, not the
+                # configured list in static order. Configured symbols break ties.
                 core_target = min(60, config.MAX_SYMBOLS)
-                core = list(configured_live[:core_target])
-                for symbol in ranked_symbols:
-                    if len(core) >= core_target:
-                        break
-                    core.append(symbol)
+                core = ranked_symbols[:core_target]
 
                 # Rotate the next 40 (or remaining capacity) through the rest of
                 # the activity-ranked catalogue every 30 minutes.
                 dynamic_capacity = max(0, config.MAX_SYMBOLS - len(core))
-                remaining = [s for s in ranked_symbols if s not in set(core)]
+                remaining = ranked_symbols[len(core):]
                 if remaining and dynamic_capacity:
                     start = (int(now // _UNIVERSE_REFRESH_SECONDS) * dynamic_capacity) % len(remaining)
                     rotated = remaining[start:] + remaining[:start]
@@ -222,11 +227,20 @@ def run_cycle():
                     "catalog_count": len(live_by_symbol),
                 })
                 symbols = (core + dynamic)[:config.MAX_SYMBOLS]
+                ticker_coverage = sum(
+                    1 for product in live_products
+                    if activity_score(product) > 0
+                )
                 logger.info(
                     "Hybrid Delta universe refreshed: core=%d rotating=%d selected=%d "
-                    "target=%d catalog_live=%d configured_live=%d unavailable=%s",
+                    "target=%d catalog_live=%d configured_live=%d ticker_turnover_coverage=%d "
+                    "top_activity=%s unavailable=%s",
                     len(core), len(dynamic), len(symbols), config.MAX_SYMBOLS,
-                    len(live_by_symbol), len(configured_live),
+                    len(live_by_symbol), len(configured_live), ticker_coverage,
+                    ",".join(
+                        f"{str(product.get('symbol','')).strip().upper()}:{activity_score(product):.0f}"
+                        for product in ranked[:10]
+                    ),
                     ",".join(unavailable) or "none",
                 )
             elif _UNIVERSE_CACHE["core"]:
@@ -264,6 +278,7 @@ def run_cycle():
         insufficient_history = 0
         stale_or_invalid = 0
         no_movement = 0
+        flat_candle_diagnostics = []
         for symbol, history in histories:
             history.sort(key=lambda item: item.timestamp)
             if not history:
@@ -292,9 +307,20 @@ def run_cycle():
                 continue
             if candle.range <= 0:
                 no_movement += 1
-                logger.debug(
-                    "Skipping %s signal trigger: candle has no price movement; "
-                    "retaining it in indicator history", symbol,
+                trailing_flat = 0
+                last_moving_candle = None
+                for prior in reversed(history):
+                    if prior.high > prior.low:
+                        last_moving_candle = prior
+                        break
+                    trailing_flat += 1
+                inactive_minutes = (
+                    round((candle.timestamp - last_moving_candle.timestamp) / 60, 1)
+                    if last_moving_candle else None
+                )
+                flat_candle_diagnostics.append(
+                    f"{symbol}(vol={candle.volume:g},price={candle.close:g},"
+                    f"flat_run={trailing_flat},last_move_min_ago={inactive_minutes})"
                 )
                 continue
             indicator_values = indicators.compute_all(symbol, candle, history)
@@ -340,6 +366,11 @@ def run_cycle():
             "Cycle complete: evaluated=%d/%d empty=%d insufficient_warmup=%d stale_or_invalid=%d no_movement=%d",
             evaluated, len(histories), empty_history, insufficient_history, stale_or_invalid, no_movement,
         )
+        if flat_candle_diagnostics:
+            logger.info(
+                "Flat-candle diagnostics (%d): %s",
+                len(flat_candle_diagnostics), ";".join(flat_candle_diagnostics),
+            )
         # Durable Neon outbox survives Render restarts; local queue is a fast fallback.
         state_store.process_unsent_queue(telegram)
         state_store.process_notification_retries(telegram)
