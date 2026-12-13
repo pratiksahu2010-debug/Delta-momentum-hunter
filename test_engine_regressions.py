@@ -1,5 +1,6 @@
 """Regression tests for the P0/P1 signal-engine corrections."""
 from datetime import datetime, timezone
+from dataclasses import replace
 import time
 
 from config import Config
@@ -107,6 +108,22 @@ def test_a6_one_shot_suppresses_second_breakout_same_utc_day():
     recross = candle(start + 7800, 100.5, 103, 100, 102, 10)
     assert engine.evaluate(pullback, history + [first, pullback]) is None
     assert engine.evaluate(recross, history + [first, pullback, recross]) is None
+
+
+def test_a6_retest_mode_waits_for_boundary_retest():
+    cfg = replace(Config(), A6_RETEST_ENABLED=True)
+    engine = EngineA6(cfg)
+    start = (int(time.time()) // 86400) * 86400
+    history = [
+        candle(start + i * 300, 100, 101, 99, 100, 10)
+        for i in range(24)
+    ]
+    breakout = candle(start + 7200, 100, 103, 100, 102, 10)
+    assert engine.evaluate(breakout, history + [breakout]) is None
+    retest = candle(start + 7500, 101, 103, 100.9, 102, 10)
+    result = engine.evaluate(retest, history + [breakout, retest])
+    assert result is not None and result.direction == "LONG"
+    assert "retest" in result.details
 
 
 def test_a8_reads_daily_baseline_from_daily_candles_argument():
