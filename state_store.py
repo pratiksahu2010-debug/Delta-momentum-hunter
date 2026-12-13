@@ -45,6 +45,7 @@ class StateStore:
 
         # Unsent signal queue (priority queue newest first)
         self.unsent_queue: List[Any] = []
+        self._neon_notification_keys = set()
 
     def _init_sqlite(self):
         """Initialize SQLite local database."""
@@ -235,6 +236,7 @@ class StateStore:
                                  int(signal.candle_time), fingerprint, float(signal.score), encoded))
                             if cursor.fetchone() is None:
                                 return None
+                self._neon_notification_keys.add(event_key)
                 return event_key
             except Exception as exc:
                 logger.error("Neon notification reservation failed; using local fallback: %s", exc)
@@ -247,6 +249,9 @@ class StateStore:
         except Exception:
             logger.exception("Local notification reservation failed")
             return None
+
+    def notification_is_neon_backed(self, event_key: str) -> bool:
+        return event_key in self._neon_notification_keys
 
     def set_notification_status(self, event_key: str, status: str) -> None:
         """Track delivery; a failed send remains retryable, never falsely delivered."""
