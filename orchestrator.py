@@ -189,6 +189,24 @@ class Orchestrator:
         combined_score = round(sum(family_means) / len(family_means), 1)
         assessment = self._entry_assessment(ctx, direction)
 
+        # Block only the clearest late-entry pattern: price is more than 3 ATR
+        # from VWAP AND the signal candle itself is larger than 1.5 ATR.
+        # This is a freshness/extension safeguard using existing data, not a
+        # new indicator or a change to any engine's trigger threshold.
+        vwap_distance = assessment.get("vwap_distance_atr")
+        body_atr = assessment.get("candle_body_atr")
+        if (vwap_distance is not None and body_atr is not None
+                and vwap_distance > 3.0 and body_atr > 1.5):
+            agg.rejection_reasons.append(
+                f"Late/overextended entry rejected (VWAP distance={vwap_distance} ATR, "
+                f"signal candle={body_atr} ATR)"
+            )
+            logger.info(
+                "Late entry rejected %s %s: VWAP distance=%.2f ATR candle=%.2f ATR",
+                symbol, direction, vwap_distance, body_atr,
+            )
+            return agg
+
         # Keep entry quality separate from setup strength. Do not mutate engine
         # result objects: other diagnostics and attribution may still reference them.
         attribution = [r.engine_name for r in direction_results]
