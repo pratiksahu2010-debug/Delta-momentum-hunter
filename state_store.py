@@ -573,48 +573,50 @@ class StateStore:
             logger.error("Feedback save error: %s", e)
             raise
 
-    def update_signal_outcomes(self, symbol: str, candles: List[Any]):
-        """Record objective 3- and 6-candle outcomes for recent signals from observed 5m bars."""
-        if not self.neon_url or not candles:
+    def update_signal_outcomes_batch(self, history_by_symbol: Dict[str, List[Any]]):
+        """Record objective 3- and 6-candle outcomes using one Neon connection per scan."""
+        if not self.neon_url or not history_by_symbol:
             return 0
         try:
-            ordered = sorted(candles, key=lambda item: item.timestamp)
-            latest_time = int(ordered[-1].timestamp)
+            ordered_histories = {
+                symbol: sorted(rows, key=lambda item: item.timestamp)
+                for symbol, rows in history_by_symbol.items()
+            }
             with closing(psycopg2.connect(self.neon_url)) as conn:
                 with conn:
                     with conn.cursor() as cursor:
                         cursor.execute(
-                            """SELECT id, candle_time, direction, indicators
+                            """SELECT id, symbol, candle_time, direction, indicators
                                FROM signals
-                               WHERE symbol=%s
-                                 AND created_at >= now() - interval '1 day'
+                               WHERE created_at >= now() - interval '1 day'
                                  AND indicators ? 'entry_price'
-                                 AND COALESCE((indicators->>'outcome_6c_complete')::boolean, FALSE)=FALSE""",
-                            (symbol,),
+                                 AND COALESCE((indicators->>'outcome_6c_complete')::boolean, FALSE)=FALSE"""
                         )
                         rows = cursor.fetchall()
                         updated = 0
-                        for signal_id, candle_time, direction, raw_indicators in rows:
+                        for signal_id, symbol, candle_time, direction, raw_indicators in rows:
+                            ordered = ordered_histories.get(symbol)
+                            if not ordered:
+                                continue
                             snapshot = raw_indicators if isinstance(raw_indicators, dict) else {}
                             try:
                                 entry = float(snapshot["entry_price"])
                                 entry_time = int(snapshot.get("entry_candle_time", candle_time))
                             except (KeyError, TypeError, ValueError):
                                 continue
-                            if entry <= 0 or latest_time <= entry_time:
+                            if entry <= 0 or int(ordered[-1].timestamp) <= entry_time:
                                 continue
-                            forward = [c for c in ordered if int(c.timestamp) > entry_time][:6]
+                            forward = [bar for bar in ordered if int(bar.timestamp) > entry_time][:6]
                             if not forward:
                                 continue
-                            sign = 1.0 if direction == "LONG" else -1.0
                             outcome_patch = {}
                             for horizon in (3, 6):
-                                if len(forward) < horizon:
+                                if len(forward) < horizon or f"outcome_{horizon}c" in snapshot:
                                     continue
                                 window = forward[:horizon]
+                                sign = 1.0 if direction == "LONG" else -1.0
                                 close_return = sign * (float(window[-1].close) - entry) / entry * 100.0
-                                favorable = []
-                                adverse = []
+                                favorable, adverse = [], []
                                 for bar in window:
                                     if direction == "LONG":
                                         favorable.append((float(bar.high) - entry) / entry * 100.0)
@@ -639,7 +641,7 @@ class StateStore:
                                 updated += 1
             return updated
         except Exception:
-            logger.exception("Objective signal outcome update failed for %s", symbol)
+            logger.exception("Batch objective signal outcome update failed")
             return 0
 
     def get_stats(self) -> Dict[str, Any]:
