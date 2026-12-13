@@ -28,6 +28,7 @@ class BacktestConfig:
     time_stop_candles: int = 8
     min_warmup_candles: int = 100
     max_holding_candles: int = 288
+    engine_names: Optional[List[str]] = None
 
 
 @dataclass
@@ -197,6 +198,12 @@ class BacktestEngine:
                 "symbol": symbol,
             }
             engine_results = self.engines.evaluate_all(symbol, ctx)
+            if self.config.engine_names:
+                allowed = set(self.config.engine_names)
+                engine_results = [
+                    result for result in engine_results
+                    if result.engine_name in allowed
+                ]
             aggregate = self.orchestrator.aggregate(engine_results, ctx)
             if not aggregate.signals:
                 continue
