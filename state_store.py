@@ -644,6 +644,118 @@ class StateStore:
             logger.exception("Batch objective signal outcome update failed")
             return 0
 
+    def update_risk_tracker_batch(self, history_by_symbol: Dict[str, List[Any]]) -> int:
+        """Resolve structural SL/TP events from forward 5m candles, conservatively."""
+        if not self.neon_url or not history_by_symbol:
+            return 0
+        try:
+            ordered_histories = {
+                symbol: sorted(rows, key=lambda item: item.timestamp)
+                for symbol, rows in history_by_symbol.items()
+            }
+            updated = 0
+            with closing(psycopg2.connect(self.neon_url)) as conn:
+                with conn:
+                    with conn.cursor() as cursor:
+                        cursor.execute(
+                            """SELECT id, symbol, direction, indicators
+                               FROM signals
+                               WHERE created_at >= now() - interval '7 days'
+                                 AND indicators ? 'risk_sl'
+                                 AND COALESCE((indicators->>'risk_terminal')::boolean, FALSE)=FALSE
+                               ORDER BY created_at ASC"""
+                        )
+                        rows = cursor.fetchall()
+                        for signal_id, symbol, direction, raw_indicators in rows:
+                            bars = ordered_histories.get(symbol)
+                            if not bars:
+                                continue
+                            snapshot = raw_indicators if isinstance(raw_indicators, dict) else {}
+                            try:
+                                entry = float(snapshot["entry_price"])
+                                stop = float(snapshot["risk_sl"])
+                                tp1 = float(snapshot["risk_tp1"])
+                                tp2 = float(snapshot["risk_tp2"])
+                                risk_distance = float(snapshot["risk_distance"])
+                                entry_time = int(snapshot.get("entry_candle_time", 0))
+                                processed_through = int(snapshot.get("risk_processed_through", entry_time))
+                                state = str(snapshot.get("risk_state", "open"))
+                                realized_r = float(snapshot.get("risk_realized_r", 0.0))
+                            except (KeyError, TypeError, ValueError, OverflowError):
+                                logger.warning("Risk tracker skipped malformed signal id=%s", signal_id)
+                                continue
+                            if entry <= 0 or risk_distance <= 0 or state not in ("open", "tp1_partial"):
+                                continue
+
+                            events = list(snapshot.get("risk_events") or [])
+                            patch = {}
+                            for bar in bars:
+                                bar_time = int(bar.timestamp)
+                                if bar_time <= processed_through or bar_time <= entry_time:
+                                    continue
+                                high, low = float(bar.high), float(bar.low)
+                                event = None
+                                if direction == "LONG":
+                                    if state == "open":
+                                        # Conservative tie-break: initial SL wins if SL and TP
+                                        # are both touched inside the same 5m candle.
+                                        if low <= stop:
+                                            event, state, realized_r = "sl_hit", "sl_hit", -1.0
+                                        elif high >= tp1:
+                                            if low <= entry:
+                                                event, state, realized_r = "tp1_then_breakeven_ambiguous", "breakeven_hit", 0.5
+                                            elif high >= tp2:
+                                                event, state, realized_r = "tp1_and_tp2_hit", "tp2_hit", 1.5
+                                            else:
+                                                event, state, realized_r = "tp1_hit_50pct", "tp1_partial", 0.5
+                                    else:  # TP1 booked; remaining 50% stop is at breakeven.
+                                        if low <= entry:
+                                            event, state, realized_r = "breakeven_hit_after_tp1", "breakeven_hit", 0.5
+                                        elif high >= tp2:
+                                            event, state, realized_r = "tp2_hit_remaining_50pct", "tp2_hit", 1.5
+                                else:
+                                    if state == "open":
+                                        if high >= stop:
+                                            event, state, realized_r = "sl_hit", "sl_hit", -1.0
+                                        elif low <= tp1:
+                                            if high >= entry:
+                                                event, state, realized_r = "tp1_then_breakeven_ambiguous", "breakeven_hit", 0.5
+                                            elif low <= tp2:
+                                                event, state, realized_r = "tp1_and_tp2_hit", "tp2_hit", 1.5
+                                            else:
+                                                event, state, realized_r = "tp1_hit_50pct", "tp1_partial", 0.5
+                                    else:
+                                        if high >= entry:
+                                            event, state, realized_r = "breakeven_hit_after_tp1", "breakeven_hit", 0.5
+                                        elif low <= tp2:
+                                            event, state, realized_r = "tp2_hit_remaining_50pct", "tp2_hit", 1.5
+
+                                processed_through = bar_time
+                                if event:
+                                    events.append({"event": event, "candle_time": bar_time})
+                                    if state in ("sl_hit", "breakeven_hit", "tp2_hit"):
+                                        break
+
+                            if processed_through != int(snapshot.get("risk_processed_through", entry_time)) or events:
+                                patch = {
+                                    "risk_state": state,
+                                    "risk_terminal": state in ("sl_hit", "breakeven_hit", "tp2_hit"),
+                                    "risk_processed_through": processed_through,
+                                    "risk_realized_r": round(realized_r, 4),
+                                    "risk_events": events,
+                                }
+                                cursor.execute(
+                                    """UPDATE signals
+                                       SET indicators=COALESCE(indicators,'{}'::jsonb) || %s::jsonb
+                                       WHERE id=%s""",
+                                    (json.dumps(patch), signal_id),
+                                )
+                                updated += 1
+            return updated
+        except Exception:
+            logger.exception("Batch SL/TP risk tracker update failed")
+            return 0
+
     def get_stats(self) -> Dict[str, Any]:
         """Return today's UTC feedback/training summary and per-engine evidence.
 
