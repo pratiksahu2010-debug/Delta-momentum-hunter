@@ -152,8 +152,20 @@ class Orchestrator:
             if not all(math.isfinite(v) and v > 0 for v in (entry, atr)):
                 return {"valid": False, "reason": "invalid_entry_or_atr"}
             buffer = 0.2 * atr
+            # Prefer the most recent confirmed local swing, not the widest
+            # extreme across the whole lookback. This keeps the stop structural
+            # without rejecting ordinary setups because of an old distant wick.
+            pivots = []
+            for index in range(1, len(prior) - 1):
+                previous_bar, pivot_bar, next_bar = prior[index - 1:index + 2]
+                if direction == "LONG":
+                    if float(pivot_bar.low) <= float(previous_bar.low) and float(pivot_bar.low) <= float(next_bar.low):
+                        pivots.append(float(pivot_bar.low))
+                else:
+                    if float(pivot_bar.high) >= float(previous_bar.high) and float(pivot_bar.high) >= float(next_bar.high):
+                        pivots.append(float(pivot_bar.high))
             if direction == "LONG":
-                swing = min(float(bar.low) for bar in prior)
+                swing = pivots[-1] if pivots else min(float(bar.low) for bar in prior[-5:])
                 structural_stop = swing - buffer
                 raw_distance = entry - structural_stop
                 if raw_distance <= 0:
@@ -164,7 +176,7 @@ class Orchestrator:
                 stop = entry - risk_distance
                 tp1, tp2 = entry + risk_distance, entry + 2.0 * risk_distance
             else:
-                swing = max(float(bar.high) for bar in prior)
+                swing = pivots[-1] if pivots else max(float(bar.high) for bar in prior[-5:])
                 structural_stop = swing + buffer
                 raw_distance = structural_stop - entry
                 if raw_distance <= 0:
