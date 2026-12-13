@@ -33,15 +33,18 @@ class EngineA3:
         self.breakout_quality = str(config.A3_BREAKOUT_QUALITY).lower()
         self.last_breakout_times: Dict[str, Dict[str, int]] = {}
 
-    def _get_prior_day_levels(self, candle: Candle, all_candles: List[Candle]) -> Optional[Dict[str, float]]:
-        """Get prior-day high/low from a complete daily candle window."""
+    def _get_prior_day_levels(self, candle: Candle, all_candles: List[Candle],
+                              daily_candles: Optional[List[Candle]] = None) -> Optional[Dict[str, float]]:
+        """Get prior-day high/low from separately fetched daily bars when available."""
+
         try:
             candle_ts = candle.timestamp
             candle_utc = datetime.fromtimestamp(candle_ts, tz=timezone.utc)
             candle_day = candle_utc.date()
 
+            source_candles = daily_candles if daily_candles is not None else all_candles
             prior_day_candles = []
-            for c in all_candles:
+            for c in source_candles:
                 c_utc = datetime.fromtimestamp(c.timestamp, tz=timezone.utc)
                 c_day = c_utc.date()
                 if c_day == candle_day - timedelta(days=1) or (
@@ -76,8 +79,9 @@ class EngineA3:
             logger.error("A3 prior day levels error: %s", e, exc_info=True)
             return None
 
-    def _get_prior_week_levels(self, candle: Candle, all_candles: List[Candle]) -> Optional[Dict[str, float]]:
-        """Get prior-week high/low from candle history."""
+    def _get_prior_week_levels(self, candle: Candle, all_candles: List[Candle],
+                               daily_candles: Optional[List[Candle]] = None) -> Optional[Dict[str, float]]:
+        """Get prior-week high/low from a complete daily or 5m history window."""
         try:
             candle_utc = datetime.fromtimestamp(candle.timestamp, tz=timezone.utc)
             current_week_start = (
@@ -91,18 +95,30 @@ class EngineA3:
             # Only calculate a previous-calendar-week level when the input
             # actually covers that whole week. Partial rolling windows create
             # false highs/lows and must not be presented as weekly levels.
+            source_candles = daily_candles if daily_candles is not None else all_candles
             relevant_candles = [
-                c for c in all_candles if start_ts <= c.timestamp < end_ts
+                c for c in source_candles if start_ts <= c.timestamp < end_ts
             ]
             if not relevant_candles:
                 logger.debug("A3: No prior-calendar-week candles found")
                 return None
-            expected_bars = 7 * 24 * 12
-            coverage_ok = (
-                min(c.timestamp for c in relevant_candles) <= start_ts + 300
-                and max(c.timestamp for c in relevant_candles) >= end_ts - 600
-                and len(relevant_candles) >= int(expected_bars * 0.95)
-            )
+            if daily_candles is not None:
+                covered_days = {
+                    datetime.fromtimestamp(c.timestamp, tz=timezone.utc).date()
+                    for c in relevant_candles
+                }
+                coverage_ok = (
+                    len(covered_days) == 7
+                    and min(c.timestamp for c in relevant_candles) <= start_ts + 86400
+                    and max(c.timestamp for c in relevant_candles) >= end_ts - 2 * 86400
+                )
+            else:
+                expected_bars = 7 * 24 * 12
+                coverage_ok = (
+                    min(c.timestamp for c in relevant_candles) <= start_ts + 300
+                    and max(c.timestamp for c in relevant_candles) >= end_ts - 600
+                    and len(relevant_candles) >= int(expected_bars * 0.95)
+                )
             if not coverage_ok:
                 logger.debug(
                     "A3: Incomplete prior-week history; weekly level disabled "
@@ -119,14 +135,15 @@ class EngineA3:
             logger.error("A3 prior week levels error: %s", e, exc_info=True)
             return None
 
-    def evaluate(self, candle: Candle, all_candles: List[Candle]) -> Optional[EngineResult]:
-        """Evaluate A3 PDH/PDL/PWH/PWL Breakout."""
+    def evaluate(self, candle: Candle, all_candles: List[Candle],
+                 daily_candles: Optional[List[Candle]] = None) -> Optional[EngineResult]:
+        """Evaluate A3 PDH/PDL/PWH/PWL Breakout using dedicated daily history."""
         try:
             levels = None
             if self.use_pdh or self.use_pdl:
-                levels = self._get_prior_day_levels(candle, all_candles)
+                levels = self._get_prior_day_levels(candle, all_candles, daily_candles)
             if self.use_pwh or self.use_pwl:
-                weekly_levels = self._get_prior_week_levels(candle, all_candles)
+                weekly_levels = self._get_prior_week_levels(candle, all_candles, daily_candles)
                 if weekly_levels:
                     levels = {**(levels or {}), **weekly_levels}
 
