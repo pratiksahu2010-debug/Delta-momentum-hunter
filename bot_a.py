@@ -107,7 +107,10 @@ def run_cycle():
         semaphore = asyncio.Semaphore(8)
         interval = 300 if config.PRIMARY_TIMEFRAME == "5m" else 60
         end_time = (int(datetime.now(timezone.utc).timestamp()) // interval) * interval - interval
-        start_time = end_time - 120 * interval
+        # Delta history supports up to 2,000 candles; retain enough context for
+        # prior-day and rolling prior-week level calculations.
+        history_limit = 2000
+        start_time = end_time - history_limit * interval
 
         async def fetch_one(symbol):
             async with semaphore:
@@ -260,6 +263,7 @@ def run_cycle():
         empty_history = 0
         insufficient_history = 0
         stale_or_invalid = 0
+        no_movement = 0
         for symbol, history in histories:
             history.sort(key=lambda item: item.timestamp)
             if not history:
@@ -284,6 +288,13 @@ def run_cycle():
                     symbol, candle_fresh, candle.age_seconds, candle_valid,
                     candle.open, candle.high, candle.low, candle.close,
                     candle.volume, candle.timestamp,
+                )
+                continue
+            if candle.range <= 0:
+                no_movement += 1
+                logger.debug(
+                    "Skipping %s signal trigger: candle has no price movement; "
+                    "retaining it in indicator history", symbol,
                 )
                 continue
             indicator_values = indicators.compute_all(symbol, candle, history)
@@ -326,8 +337,8 @@ def run_cycle():
                         state_store.queue_unsent(signal_item, event_key=event_key)
             evaluated += 1
         logger.info(
-            "Cycle complete: evaluated=%d/%d empty=%d insufficient_warmup=%d stale_or_invalid=%d",
-            evaluated, len(histories), empty_history, insufficient_history, stale_or_invalid,
+            "Cycle complete: evaluated=%d/%d empty=%d insufficient_warmup=%d stale_or_invalid=%d no_movement=%d",
+            evaluated, len(histories), empty_history, insufficient_history, stale_or_invalid, no_movement,
         )
         # Durable Neon outbox survives Render restarts; local queue is a fast fallback.
         state_store.process_unsent_queue(telegram)
