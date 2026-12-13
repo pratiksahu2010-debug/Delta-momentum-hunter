@@ -103,6 +103,7 @@ class EngineA3:
                 logger.debug("A3: No prior-calendar-week candles found")
                 return None
             if daily_candles is not None:
+                expected_bars = 7
                 covered_days = {
                     datetime.fromtimestamp(c.timestamp, tz=timezone.utc).date()
                     for c in relevant_candles
