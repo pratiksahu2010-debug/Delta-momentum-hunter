@@ -64,15 +64,17 @@ class Orchestrator:
         # Typically, contradictory signals for the same event should be flagged.
         if long_results and short_results:
             agg.rejection_reasons.append("Contradictory directions (LONG and SHORT) fired simultaneously")
-            logger.warning("Contradictory signals for %s at %s", symbol, candle_time)
-            # Proceed with the stronger direction (if any) or skip both
-            # For this implementation, we skip if they strongly conflict
+            logger.warning(
+                "Contradictory signals for %s at %s: LONG=%d SHORT=%d",
+                symbol, candle_time, len(long_results), len(short_results),
+            )
+            # A tie is ambiguous; never resolve it by an arbitrary LONG bias.
+            if len(long_results) == len(short_results):
+                agg.rejection_reasons.append("Equal directional votes; signal rejected")
+                return agg
 
-        # Process strongest direction
-        if len(long_results) >= len(short_results):
-            direction_results = long_results
-        else:
-            direction_results = short_results
+        # Process the direction with the larger number of independent engine votes.
+        direction_results = long_results if len(long_results) > len(short_results) else short_results
 
         if not direction_results:
             return agg
