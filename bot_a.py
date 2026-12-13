@@ -265,6 +265,16 @@ def run_cycle():
                 len(symbols), config.MAX_SYMBOLS,
             )
 
+        # Keep unresolved signal symbols in the scan so universe rotation cannot
+        # silently stop their SL/TP monitoring.
+        try:
+            open_risk_symbols = state_store.get_open_risk_symbols()
+        except Exception:
+            logger.exception("Could not load open risk symbols for scan priority")
+            open_risk_symbols = []
+        if open_risk_symbols:
+            symbols = list(dict.fromkeys(open_risk_symbols + symbols))
+            logger.info("Prioritizing %d symbols with unresolved SL/TP plans", len(open_risk_symbols))
         candidate_histories = await asyncio.gather(*(fetch_one(symbol) for symbol in symbols))
         # Select active markets before fetching daily baselines, all on this same
         # event loop so the shared aiohttp session is never reused across loops.
