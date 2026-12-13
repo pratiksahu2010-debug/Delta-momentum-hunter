@@ -13,6 +13,7 @@ from engines_a4 import EngineA4
 from engines_a5 import EngineA5
 from engines_a6 import EngineA6
 from engines_a8 import EngineA8
+from engines_a7 import EngineA7
 from backtest import BacktestConfig, BacktestEngine
 from engines import EngineSuite
 from indicators import IndicatorSuite
@@ -240,3 +241,38 @@ def test_backtest_fetches_both_resolutions_in_one_async_session():
     assert len(five) == 1 and len(daily) == 1
     assert feed.calls == ["5m", "1d"]
     assert feed.closed
+
+
+
+def test_a7_refuses_partial_day_proxy_for_utc_open():
+    engine = EngineA7(Config())
+    day_start = (int(time.time()) // 86400) * 86400
+    partial_history = [candle(day_start + 3600, 100, 102, 99, 101)]
+    assert engine._get_day_open(partial_history, day_start + 3600) is None
+    daily_bar = candle(day_start, 98, 105, 97, 102)
+    assert engine._get_day_open(
+        partial_history, day_start + 3600, [daily_bar]
+    ) == 98.0
+
+
+def test_a4_refuses_partial_utc_day_vwap_history():
+    engine = EngineA4(Config())
+    day_start = (int(time.time()) // 86400) * 86400
+    history = [
+        candle(day_start + 3600 + i * 300, 99, 100, 98, 99, 10)
+        for i in range(20)
+    ]
+    current = candle(day_start + 9600, 101, 103, 100, 102, 10)
+    assert engine.evaluate(current, history + [current]) is None
+
+
+def test_a8_refuses_partial_developing_utc_day_range():
+    engine = EngineA8(Config())
+    engine._get_daily_ranges = lambda *args: [20.0] * engine.compare_last
+    day_start = (int(time.time()) // 86400) * 86400
+    history = [
+        candle(day_start + 3600 + i * 300, 100, 103, 99, 102)
+        for i in range(20)
+    ]
+    current = candle(day_start + 9600, 102, 110, 101, 109)
+    assert engine.evaluate(current, history + [current]) is None
