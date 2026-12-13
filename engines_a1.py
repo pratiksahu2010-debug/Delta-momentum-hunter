@@ -31,7 +31,9 @@ class EngineA1:
         self.atr_multiplier = float(
             config.A1_ATR_MULTIPLIER
         )  # e.g., 2.0: acceleration must be 2x ATR
-        self.roc_window = int(config.A1_ROC_WINDOW)  # e.g., 5-period ROC
+        configured_window = int(config.A1_ROC_WINDOW)
+        # IndicatorSuite exposes deterministic 5- and 10-bar ROC series.
+        self.roc_window = 10 if configured_window >= 10 else 5
         self.vol_expansion = float(config.A1_VOL_EXPANSION)  # e.g., 1.5x avg volume
 
     def evaluate(self, candle: Candle, indicators: IndicatorResult) -> Optional[EngineResult]:
@@ -44,6 +46,7 @@ class EngineA1:
             atr = indicators.atr
             roc_5 = indicators.roc_5
             roc_10 = indicators.roc_10
+            roc_signal = roc_10 if self.roc_window == 10 else roc_5
             rel_volume = indicators.rel_volume
             candle_body = indicators.candle_body
             candle_range = indicators.candle_range
@@ -53,13 +56,13 @@ class EngineA1:
             if np.isnan(atr) or atr <= 0:
                 logger.debug("A1: Invalid ATR (%s)", atr)
                 return None
-            if np.isnan(roc_5):
-                logger.debug("A1: Invalid ROC_5 (%s)", roc_5)
+            if not np.isfinite(roc_signal):
+                logger.debug("A1: Invalid ROC_%s (%s)", self.roc_window, roc_signal)
                 return None
 
             # ROC is a percentage while ATR is an absolute price distance.
             # Convert ROC back into price displacement before ATR normalization.
-            prior_close = candle.close / (1.0 + roc_5 / 100.0) if (1.0 + roc_5 / 100.0) > 0 else np.nan
+            prior_close = candle.close / (1.0 + roc_signal / 100.0) if (1.0 + roc_signal / 100.0) > 0 else np.nan
             if not np.isfinite(prior_close) or prior_close <= 0:
                 logger.debug("A1: Invalid implied prior close from ROC (%s)", roc_5)
                 return None
@@ -79,14 +82,14 @@ class EngineA1:
 
             # Directional ROC confirmation is symmetric for LONG and SHORT.
             roc_directional = (
-                (roc_5 > 0 and close_location > 0)
-                or (roc_5 < 0 and close_location < 0)
+                (roc_signal > 0 and close_location > 0)
+                or (roc_signal < 0 and close_location < 0)
             )
 
             # Require the medium ROC to agree with the short ROC when available.
             roc_aligned = True
             if not np.isnan(roc_10):
-                roc_aligned = (roc_5 > 0 and roc_10 > 0) or (roc_5 < 0 and roc_10 < 0)
+                roc_aligned = (roc_signal > 0 and roc_10 > 0) or (roc_signal < 0 and roc_10 < 0)
                 if not roc_aligned:
                     logger.debug(
                         "A1: Suppressed — ROC5 (%s) and ROC10 (%s) disagree", roc_5, roc_10
@@ -105,7 +108,7 @@ class EngineA1:
                 return None
 
             # Direction follows both the ROC sign and candle close location.
-            direction = "LONG" if roc_5 > 0 and close_location > 0 else "SHORT"
+            direction = "LONG" if roc_signal > 0 and close_location > 0 else "SHORT"
 
             # Compute score (1-10 scale, normalized to 10)
             score_components = []
@@ -128,7 +131,7 @@ class EngineA1:
             details = (
                 f"A1 Momentum Explosion: accel={acceleration_condition}, "
                 f"body_strength={body_strength:.2f}, close_loc={close_location:.2f}, "
-                f"rel_vol={rel_volume:.2f}, roc5={roc_5:.2f}%, displacement_atr={atr_normalized_roc:.2f}, dir={direction}"
+                f"rel_vol={rel_volume:.2f}, roc{self.roc_window}={roc_signal:.2f}%, displacement_atr={atr_normalized_roc:.2f}, dir={direction}"
             )
 
             timestamp = int(candle.timestamp)
