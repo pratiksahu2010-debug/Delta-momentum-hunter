@@ -573,6 +573,75 @@ class StateStore:
             logger.error("Feedback save error: %s", e)
             raise
 
+    def update_signal_outcomes(self, symbol: str, candles: List[Any]):
+        """Record objective 3- and 6-candle outcomes for recent signals from observed 5m bars."""
+        if not self.neon_url or not candles:
+            return 0
+        try:
+            ordered = sorted(candles, key=lambda item: item.timestamp)
+            latest_time = int(ordered[-1].timestamp)
+            with closing(psycopg2.connect(self.neon_url)) as conn:
+                with conn:
+                    with conn.cursor() as cursor:
+                        cursor.execute(
+                            """SELECT id, candle_time, direction, indicators
+                               FROM signals
+                               WHERE symbol=%s
+                                 AND created_at >= now() - interval '1 day'
+                                 AND indicators ? 'entry_price'
+                                 AND COALESCE((indicators->>'outcome_6c_complete')::boolean, FALSE)=FALSE""",
+                            (symbol,),
+                        )
+                        rows = cursor.fetchall()
+                        updated = 0
+                        for signal_id, candle_time, direction, raw_indicators in rows:
+                            snapshot = raw_indicators if isinstance(raw_indicators, dict) else {}
+                            try:
+                                entry = float(snapshot["entry_price"])
+                                entry_time = int(snapshot.get("entry_candle_time", candle_time))
+                            except (KeyError, TypeError, ValueError):
+                                continue
+                            if entry <= 0 or latest_time <= entry_time:
+                                continue
+                            forward = [c for c in ordered if int(c.timestamp) > entry_time][:6]
+                            if not forward:
+                                continue
+                            sign = 1.0 if direction == "LONG" else -1.0
+                            outcome_patch = {}
+                            for horizon in (3, 6):
+                                if len(forward) < horizon:
+                                    continue
+                                window = forward[:horizon]
+                                close_return = sign * (float(window[-1].close) - entry) / entry * 100.0
+                                favorable = []
+                                adverse = []
+                                for bar in window:
+                                    if direction == "LONG":
+                                        favorable.append((float(bar.high) - entry) / entry * 100.0)
+                                        adverse.append((float(bar.low) - entry) / entry * 100.0)
+                                    else:
+                                        favorable.append((entry - float(bar.low)) / entry * 100.0)
+                                        adverse.append((entry - float(bar.high)) / entry * 100.0)
+                                outcome_patch[f"outcome_{horizon}c"] = {
+                                    "candles": horizon,
+                                    "return_pct": round(close_return, 5),
+                                    "mfe_pct": round(max(favorable), 5),
+                                    "mae_pct": round(min(adverse), 5),
+                                    "observed_through": int(window[-1].timestamp),
+                                }
+                                if horizon == 6:
+                                    outcome_patch["outcome_6c_complete"] = True
+                            if outcome_patch:
+                                cursor.execute(
+                                    "UPDATE signals SET indicators=COALESCE(indicators,'{}'::jsonb) || %s::jsonb WHERE id=%s",
+                                    (json.dumps(outcome_patch), signal_id),
+                                )
+                                updated += 1
+            return updated
+        except Exception:
+            logger.exception("Objective signal outcome update failed for %s", symbol)
+            return 0
+
     def get_stats(self) -> Dict[str, Any]:
         """Return today's UTC feedback/training summary and per-engine evidence.
 
