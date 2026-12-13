@@ -332,7 +332,8 @@ class BacktestEngine:
             exit_price, exit_time = fill, bar.timestamp
             exit_reason = "backtest_end" if not partial_done else "backtest_end_after_tp1"
 
-        net_pnl = realized_gross - fees_fraction - slip
+        # Adverse slippage is already reflected in entry_fill and every exit fill.
+        net_pnl = realized_gross - fees_fraction
         return Trade(
             symbol=signal.symbol,
             engine_name=signal.engine_name,
@@ -347,7 +348,7 @@ class BacktestEngine:
             max_favorable_pct=float(max_favorable),
             max_adverse_pct=float(max_adverse),
             duration_candles=max(1, sum(1 for bar in future_candles if bar.timestamp <= exit_time)),
-            fees_paid=float(fees_fraction + slip),
+            fees_paid=float(fees_fraction),
             indicators_at_entry={
                 key: value for key, value in ctx.items()
                 if key.startswith("entry_") or key.startswith("risk_")
