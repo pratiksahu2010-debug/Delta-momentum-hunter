@@ -47,7 +47,7 @@ class EngineResult:
         self.candle_time = candle_time
         self.threshold = threshold
         self.score = score
-        self.conditions_met = conditions_met
+        self.conditions_met = bool(conditions_met)
         self.details = details
         self.timestamp = timestamp
         self.indicators_ctx = dict(indicators_ctx or {})
