@@ -109,7 +109,9 @@ class EngineSuite:
                 history = ctx.get("history") or [candle]
                 previous = ctx.get("previous_indicators")
                 name = engine.__class__.__name__
-                if name in ("EngineA3", "EngineA4", "EngineA6", "EngineA8"):
+                if name in ("EngineA3", "EngineA8"):
+                    result = engine.evaluate(candle, history, ctx.get("daily_history"))
+                elif name in ("EngineA4", "EngineA6"):
                     result = engine.evaluate(candle, history)
                 elif name == "EngineA7":
                     result = engine.evaluate(candle, history, indicators_result)
