@@ -166,6 +166,21 @@ class DataFeed:
         logger.info("Delta returned %d unique %s/%s products", len(result), contract_types, state)
         return result
 
+    async def fetch_tickers(self, contract_types: str = "perpetual_futures") -> List[Dict]:
+        """Fetch public rolling 24h ticker statistics for universe ranking."""
+        data = await self._get("tickers", {"contract_types": contract_types})
+        if not data:
+            logger.warning("Delta ticker statistics unavailable")
+            return []
+        result = data.get("result") or data.get("tickers") or []
+        if not isinstance(result, list):
+            logger.warning("Delta ticker response had an unexpected shape")
+            return []
+        return [
+            ticker for ticker in result
+            if isinstance(ticker, dict) and ticker.get("symbol")
+        ]
+
     async def fetch_candle_history(self, symbol: str, interval: str = "5m",
                                   start_time: Optional[int] = None,
                                   end_time: Optional[int] = None) -> List[Candle]:
